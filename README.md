@@ -131,7 +131,8 @@ Dry-run output contains copyable `iptables` commands. Existing rules are
 skipped by checking the chain for an existing `DROP` rule with the same source.
 Live runs also remove pre-existing duplicate `DROP` rules, retaining one rule
 per source CIDR. This makes repeated runs idempotent and prevents duplicate
-subnet rules.
+subnet rules. A per-chain `flock` lock serializes concurrent live runs, closing
+the race where two executions check the same source and append simultaneously.
 
 The ASN summary counts all suspicious IPs in each reported `/24`, attributed to
 that `/24`'s representative ASN. It is a source-IP count rather than a count of
@@ -405,7 +406,7 @@ Runtime requirements:
 
 - Bash 4+
 - Python 3.4+
-- `iptables`, `iptables-save`, and `tail`
+- `iptables`, `iptables-save`, `tail`, and `flock` for live mode
 - Python standard library modules, including `sqlite3`
 - network access to the configured ASN lookup and country-zone sources
 

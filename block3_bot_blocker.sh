@@ -104,6 +104,19 @@ if [ "$APPLY_RULES" = "1" ] && [ "$EUID" -ne 0 ]; then
     exit 1
 fi
 
+# Prevent concurrent live runs from checking and appending the same source.
+if [ "$APPLY_RULES" = "1" ]; then
+    if ! command -v flock >/dev/null 2>&1; then
+        echo "# ERROR: APPLY_RULES=1 requires flock to prevent concurrent duplicate rules" >&2
+        exit 1
+    fi
+    exec 9>"/run/lock/block3-${IPTABLES_CHAIN}.lock"
+    if ! flock -w 60 9; then
+        echo "# ERROR: Could not acquire blocker lock for chain $IPTABLES_CHAIN" >&2
+        exit 1
+    fi
+fi
+
 # Create local cache directory only for the SQLite backend
 if [ "$ASN_CACHE_BACKEND" = "sqlite" ]; then
     mkdir -p "$(dirname "$ASN_CACHE")" 2>/dev/null || true
@@ -725,7 +738,7 @@ def create_chain(name):
 
 def rule_exists(chain, ip):
     """Return True when the chain already drops the given source."""
-    source = ip if '/' in ip else ip + '/32'
+    source = str(ipaddress.ip_network(ip if '/' in ip else ip + '/32', strict=False))
     try:
         output = subprocess.check_output(
             ['iptables', '-S', chain], stderr=subprocess.PIPE
@@ -745,7 +758,7 @@ def add_rule(chain, ip, comment):
         if rule_exists(chain, ip):
             return False
         comment = comment.replace("'", "`")[:70]
-        source = ip if '/' in ip else ip+'/32'
+        source = str(ipaddress.ip_network(ip if '/' in ip else ip + '/32', strict=False))
         return subprocess.call(['iptables', '-A', chain, '-s', source, '-m', 'comment',
                               '--comment', comment, '-j', 'DROP'], stdout=subprocess.PIPE, stderr=subprocess.PIPE) == 0
     except: return False
@@ -760,7 +773,7 @@ def save_rules():
 def delete_rule(chain, ip):
     """Delete the exact DROP rule for a source, including comment matches."""
     try:
-        source = ip if '/' in ip else ip+'/32'
+        source = str(ipaddress.ip_network(ip if '/' in ip else ip + '/32', strict=False))
         output = subprocess.check_output(
             ['iptables', '-S', chain], stderr=subprocess.PIPE
         ).decode('utf-8', 'replace')
@@ -768,7 +781,10 @@ def delete_rule(chain, ip):
             tokens = shlex.split(line)
             if len(tokens) < 4 or tokens[0] != '-A' or '-s' not in tokens or '-j' not in tokens:
                 continue
-            if tokens[tokens.index('-s') + 1] != source or tokens[tokens.index('-j') + 1] != 'DROP':
+            rule_source = str(ipaddress.ip_network(
+                tokens[tokens.index('-s') + 1], strict=False
+            ))
+            if rule_source != source or tokens[tokens.index('-j') + 1] != 'DROP':
                 continue
             args = ['iptables', '-D'] + tokens[1:]
             return subprocess.call(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE) == 0
@@ -795,7 +811,12 @@ def cleanup_duplicate_rules(chain):
             continue
         if tokens[tokens.index('-j') + 1] != 'DROP':
             continue
-        source = tokens[tokens.index('-s') + 1]
+        try:
+            source = str(ipaddress.ip_network(
+                tokens[tokens.index('-s') + 1], strict=False
+            ))
+        except ValueError:
+            continue
         if source not in seen_sources:
             seen_sources.add(source)
             continue
