@@ -36,8 +36,9 @@
 #
 # Block reason / iptables comment schema:
 #   Bot:<reason>[+<reason>]|IPs:<distinct-ip-count>|AS<asn>|C:<country>|<description>
-#   Reasons: 404 | scans | bot (at most the first two detected reason types)
-#   Example: Bot:404+bot|IPs:3|AS15169|C:US|Company
+#   Reasons: 404 | scans(<path-category>,...) | bot
+#   At most the first two reason types are recorded.
+#   Example: Bot:404+scans(Env,Git)|IPs:3|AS15169|C:US|Company
 #   Comments replace apostrophes and are truncated to 70 characters.
 #
 
@@ -136,7 +137,7 @@ fi
 # Embedded Python script
 python3 << 'PYTHON_SCRIPT'
 from __future__ import print_function
-import os, re, sys, json, time, subprocess
+import os, re, sys, json, time, shlex, subprocess
 import ipaddress
 from datetime import datetime, timedelta
 from collections import defaultdict
@@ -720,8 +721,27 @@ def create_chain(name):
     
     return True
 
+def rule_exists(chain, ip):
+    """Return True when the chain already drops the given source."""
+    source = ip if '/' in ip else ip + '/32'
+    try:
+        output = subprocess.check_output(
+            ['iptables', '-S', chain], stderr=subprocess.PIPE
+        ).decode('utf-8', 'replace')
+        for line in output.splitlines():
+            tokens = shlex.split(line)
+            if '-s' not in tokens or '-j' not in tokens:
+                continue
+            if tokens[tokens.index('-s') + 1] == source and tokens[tokens.index('-j') + 1] == 'DROP':
+                return True
+        return False
+    except (OSError, subprocess.CalledProcessError):
+        return False
+
 def add_rule(chain, ip, comment):
     try:
+        if rule_exists(chain, ip):
+            return False
         comment = comment.replace("'", "`")[:70]
         source = ip if '/' in ip else ip+'/32'
         return subprocess.call(['iptables', '-A', chain, '-s', source, '-m', 'comment',
@@ -736,12 +756,58 @@ def save_rules():
     except: return False
 
 def delete_rule(chain, ip):
-    """Delete a specific rule from iptables chain."""
+    """Delete the exact DROP rule for a source, including comment matches."""
     try:
         source = ip if '/' in ip else ip+'/32'
-        return subprocess.call(['iptables', '-D', chain, '-s', source, '-j', 'DROP'],
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE) == 0
+        output = subprocess.check_output(
+            ['iptables', '-S', chain], stderr=subprocess.PIPE
+        ).decode('utf-8', 'replace')
+        for line in output.splitlines():
+            tokens = shlex.split(line)
+            if len(tokens) < 4 or tokens[0] != '-A' or '-s' not in tokens or '-j' not in tokens:
+                continue
+            if tokens[tokens.index('-s') + 1] != source or tokens[tokens.index('-j') + 1] != 'DROP':
+                continue
+            args = ['iptables', '-D'] + tokens[1:]
+            return subprocess.call(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE) == 0
+        return False
     except: return False
+
+def cleanup_duplicate_rules(chain):
+    """Keep the first DROP rule for each source and delete later duplicates."""
+    try:
+        output = subprocess.check_output(
+            ['iptables', '-S', chain], stderr=subprocess.PIPE
+        ).decode('utf-8', 'replace')
+    except (OSError, subprocess.CalledProcessError):
+        return 0
+
+    seen_sources = set()
+    removed = 0
+    for line in output.splitlines():
+        try:
+            tokens = shlex.split(line)
+        except ValueError:
+            continue
+        if len(tokens) < 4 or tokens[0] != '-A' or '-s' not in tokens or '-j' not in tokens:
+            continue
+        if tokens[tokens.index('-j') + 1] != 'DROP':
+            continue
+        source = tokens[tokens.index('-s') + 1]
+        if source not in seen_sources:
+            seen_sources.add(source)
+            continue
+        if subprocess.call(
+            ['iptables', '-D'] + tokens[1:],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        ) == 0:
+            removed += 1
+            print('# Removed duplicate rule: {0}'.format(source))
+        else:
+            print('# WARNING: Could not remove duplicate rule: {0}'.format(
+                source
+            ), file=sys.stderr)
+    return removed
 
 def cleanup_expired_rules(chain, tracker, rule_ttl):
     """Remove expired rules from iptables chain."""
@@ -828,17 +894,28 @@ def detect_threats(logs):
 # Read logs
 def read_logs():
     logs = []
+    seen_lines = set()
+    duplicate_count = 0
     for path in [LOGFILE, ERRORLOG]:
         if not os.path.isfile(path): continue
         try:
             if LOG_LINES > 0:
                 p = subprocess.Popen(['tail', '-n', str(LOG_LINES), path], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                logs.extend([l.decode('utf-8', 'replace') for l in p.stdout])
+                lines = [l.decode('utf-8', 'replace') for l in p.stdout]
                 p.wait()
             else:
-                with open(path) as f: logs.extend(f.readlines())
-        except: pass
-    return logs
+                with open(path) as f:
+                    lines = f.readlines()
+            for line in lines:
+                normalized = line.rstrip('\r\n')
+                if normalized in seen_lines:
+                    duplicate_count += 1
+                    continue
+                seen_lines.add(normalized)
+                logs.append(line)
+        except:
+            pass
+    return logs, duplicate_count
 
 # ASN lookup
 def get_asn(ip):
@@ -977,6 +1054,11 @@ else:
 
 # Cleanup expired rules if enabled
 expired_removed = 0
+duplicates_removed = 0
+if not DRY_RUN:
+    duplicates_removed = cleanup_duplicate_rules(IPTABLES_CHAIN)
+    if duplicates_removed:
+        log_event("Removed {0} duplicate rules".format(duplicates_removed))
 if not DRY_RUN and CLEANUP_RULES:
     expired_removed = cleanup_expired_rules(IPTABLES_CHAIN, rule_tracker, RULE_TTL)
     if expired_removed > 0:
@@ -984,9 +1066,25 @@ if not DRY_RUN and CLEANUP_RULES:
         print('# Cleaned up {0} expired rules'.format(expired_removed))
         print()
 
-logs = read_logs()
+logs, duplicate_log_lines = read_logs()
 print('# Loaded {0} log lines'.format(len(logs)))
-log_event("Loaded {0} log lines from {1}".format(len(logs), LOGFILE))
+if LOG_LINES > 0:
+    log_event(
+        "Loaded {0} total log lines (up to {1} per file from {2} and {3})".format(
+            len(logs), LOG_LINES, LOGFILE, ERRORLOG
+        )
+    )
+else:
+    log_event("Loaded {0} total log lines from {1} and {2}".format(
+        len(logs), LOGFILE, ERRORLOG
+    ))
+if duplicate_log_lines:
+    log_event("Ignored {0} duplicate log lines shared by access/error inputs".format(
+        duplicate_log_lines
+    ))
+    print('# Ignored {0} duplicate log lines shared by access/error inputs'.format(
+        duplicate_log_lines
+    ))
 
 threats = detect_threats(logs)
 print('# Found {0} threat /24 ranges'.format(len(threats)))
@@ -1017,15 +1115,29 @@ print('# ' + '='*68)
 print()
 
 rules = 0
+rules_skipped = 0
 asn_count = defaultdict(int)
 
 for subnet in sorted(threats.keys())[:100]:
     ips = threats[subnet]
     types = set()
+    scan_types = set()
     ip_count = len(ips)
     for ip, data in ips:
-        types.update(k for k in data.keys() if data[k])
-    threat_name = '+'.join(sorted(types)[:2])
+        if data.get('404', 0) >= IP_404_THRESHOLD:
+            types.add('404')
+        if data.get('bot', 0) > 0:
+            types.add('bot')
+        if data.get('scans'):
+            types.add('scans')
+        scan_types.update(data.get('scans', {}).keys())
+    reasons = []
+    for threat_type in sorted(types):
+        if threat_type == 'scans' and scan_types:
+            reasons.append('scans({0})'.format(','.join(sorted(scan_types))))
+        else:
+            reasons.append(threat_type)
+    threat_name = '+'.join(reasons[:2])
     ip = ips[0][0]
     asn, description, country = get_asn(ip)
     comment = 'Bot:{0}|IPs:{1}|AS{2}|C:{3}|{4}'.format(
@@ -1040,6 +1152,14 @@ for subnet in sorted(threats.keys())[:100]:
         print('# sudo iptables -A {0} -s {1} -m comment --comment \'{2}\' -j DROP'.format(IPTABLES_CHAIN, subnet, comment[:70]))
         print()
     else:
+        if rule_exists(IPTABLES_CHAIN, subnet):
+            log_event("EXISTS {0} | Rule already present; skipped duplicate".format(
+                subnet
+            ), "INFO")
+            print('# Rule already exists: {0} (skipped)'.format(subnet))
+            rules_skipped += 1
+            asn_count[asn] += ip_count
+            continue
         if add_rule(IPTABLES_CHAIN, subnet, comment):
             rule_tracker.add_rule(subnet, asn, comment[:70], int(RULE_TTL))
             log_event("BLOCKED {0} | Threat: {1} | IPs: {2} | ASN: {3} | Country: {4}".format(
@@ -1047,7 +1167,7 @@ for subnet in sorted(threats.keys())[:100]:
             ), "BLOCKED")
             rules += 1
     
-    asn_count[asn] += 1
+    asn_count[asn] += ip_count
 
 print('# ' + '='*68)
 print('# ASN-LEVEL THREATS')
@@ -1062,6 +1182,8 @@ print('# SUMMARY')
 print('# ' + '='*68)
 print('# Total /24 ranges: {0}'.format(len(threats)))
 print('# Rules applied: {0}'.format(rules if not DRY_RUN else len(threats)))
+print('# Duplicate rules skipped: {0}'.format(rules_skipped))
+print('# Existing duplicate rules removed: {0}'.format(duplicates_removed))
 print('# Expired rules removed: {0}'.format(expired_removed if not DRY_RUN else 0))
 print('# Mode: {0}'.format('LIVE' if not DRY_RUN else 'DRY RUN'))
 print()
@@ -1069,8 +1191,11 @@ print()
 log_event("Summary | Total ranges: {0} | Rules applied: {1} | Expired removed: {2}".format(
     len(threats), rules if not DRY_RUN else 0, expired_removed if not DRY_RUN else 0
 ))
+log_event("Duplicate rules skipped: {0}".format(
+    rules_skipped
+))
 
-if not DRY_RUN and rules > 0:
+if not DRY_RUN and (rules > 0 or expired_removed > 0 or duplicates_removed > 0):
     if save_rules(): print('# Rules saved to /etc/iptables/rules.v4')
     print('# Chain {0} linked to INPUT (line 1) for packet processing priority'.format(IPTABLES_CHAIN))
     print('# To view: sudo iptables -L {0} -n -v'.format(IPTABLES_CHAIN))

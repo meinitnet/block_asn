@@ -123,8 +123,14 @@ In live mode, the script:
 6. saves the current rules to `/etc/iptables/rules.v4` after adding rules.
 
 Dry-run output contains copyable `iptables` commands. Existing rules are
-intentionally handled through the tracked subnet and the normal append command;
-review repeated cron usage when operating the firewall manually.
+skipped by checking the chain for an existing `DROP` rule with the same source.
+Live runs also remove pre-existing duplicate `DROP` rules, retaining one rule
+per source CIDR. This makes repeated runs idempotent and prevents duplicate
+subnet rules.
+
+The ASN summary counts all suspicious IPs in each reported `/24`, attributed to
+that `/24`'s representative ASN. It is a source-IP count rather than a count of
+blocked `/24` ranges.
 
 ### Block-reason comment schema
 
@@ -138,7 +144,9 @@ Fields:
 
 - `Bot`: marker identifying Block3 comments;
 - `reason`: alphabetically sorted detected reason types, limited to the first
-  two: `404`, `scans`, or `bot`;
+  two: `404`, `scans(<path-category>,...)`, or `bot`;
+- `scans(...)`: the dangerous path categories observed across the suspicious
+  IPs, for example `scans(Env,Git)` or `scans(Admin,WPConfig)`;
 - `IPs`: distinct suspicious addresses found in the `/24`;
 - `AS`: ASN returned by lookup;
 - `C`: two-letter country value returned by lookup;
@@ -236,7 +244,7 @@ process output for warnings.
 | `APPLY_RULES` | `0` | `0` for dry-run, `1` to change iptables |
 | `LOGFILE` | `/var/log/apache2/access.log` | Access log |
 | `ERRORLOG` | `/var/log/apache2/error_log` | Error log |
-| `LOG_LINES` | `1000` | Tail lines from each input; `0` reads all lines |
+| `LOG_LINES` | `1000` | Tail lines from each input log separately; total may be 2000 when both logs exist. `0` reads all lines |
 | `ASN_CACHE_BACKEND` | `sqlite` | ASN cache backend: `sqlite` or `mysql` |
 | `ASN_CACHE` | `/var/cache/apache-ip-scanner/asn_cache.db` | ASN SQLite cache |
 | `MYSQL_ENABLED` | `0` | Compatibility alias that selects `mysql` if `ASN_CACHE_BACKEND` is unset |
@@ -257,6 +265,8 @@ process output for warnings.
 | `BLOCKER_LOG` | `/var/log/block3_bot_blocker.log` | Decision log |
 
 Positive integer values are required for the two detection thresholds.
+Identical lines present in both `LOGFILE` and `ERRORLOG` are counted once; the
+run reports how many duplicates were ignored.
 
 ## Selectable SQLite or MySQL Storage
 
