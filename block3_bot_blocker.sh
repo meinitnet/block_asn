@@ -657,10 +657,12 @@ def load_country_ranges():
                     cidr = line.strip().decode("ascii", "ignore")
                     if cidr:
                         ranges.append(cidr)
+                        COUNTRY_RANGES_BY_CODE.setdefault(country.upper(), []).append(cidr)
         except IOError:
             pass
     return ranges
 
+COUNTRY_RANGES_BY_CODE = {}
 COUNTRY_RANGES = load_country_ranges()
 
 # Iptables functions
@@ -839,21 +841,31 @@ def is_legitimate_bot(user_agent):
             return True
     return False
 
-def is_whitelisted(subnet):
+def whitelist_match(subnet):
+    """Return ('country', code), ('cidr', None), or None."""
     try:
         network = ipaddress.ip_network(subnet, strict=False)
     except ValueError:
-        return False
-    for cidr in WHITELIST_RANGES + COUNTRY_RANGES:
+        return None
+    for cidr in WHITELIST_RANGES:
         try:
-            allowed = ipaddress.ip_network(cidr, strict=False)
-            if network.overlaps(allowed):
-                return True
+            if network.overlaps(ipaddress.ip_network(cidr, strict=False)):
+                return ('cidr', None)
         except ValueError:
             continue
-    return False
+    for country, cidrs in COUNTRY_RANGES_BY_CODE.items():
+        for cidr in cidrs:
+            try:
+                if network.overlaps(ipaddress.ip_network(cidr, strict=False)):
+                    return ('country', country)
+            except ValueError:
+                continue
+    return None
+
+WHITELISTED_COUNTRY_THREATS = {}
 
 def detect_threats(logs):
+    WHITELISTED_COUNTRY_THREATS.clear()
     threats = defaultdict(dict)
     for line in logs:
         # Skip if request is from a legitimate bot
@@ -886,10 +898,39 @@ def detect_threats(logs):
     for ip, data in suspicious.items():
         subnet = '.'.join(ip.split('.')[:3]) + '.0/24'
         subnets[subnet].append((ip, data))
-    return {
-        subnet: ips for subnet, ips in subnets.items()
-        if len(ips) >= SUBNET_IP_THRESHOLD and not is_whitelisted(subnet)
-    }
+    blockable = {}
+    for subnet, ips in subnets.items():
+        if len(ips) < SUBNET_IP_THRESHOLD:
+            continue
+        match = whitelist_match(subnet)
+        if match and match[0] == 'country':
+            WHITELISTED_COUNTRY_THREATS[subnet] = {
+                'country': match[1],
+                'ips': ips
+            }
+        elif not match:
+            blockable[subnet] = ips
+    return blockable
+
+def threat_reason(ips):
+    """Build a stable block reason from aggregated IP observations."""
+    types = set()
+    scan_types = set()
+    for unused_ip, data in ips:
+        if data.get('404', 0) >= IP_404_THRESHOLD:
+            types.add('404')
+        if data.get('bot', 0) > 0:
+            types.add('bot')
+        if data.get('scans'):
+            types.add('scans')
+        scan_types.update(data.get('scans', {}).keys())
+    reasons = []
+    for threat_type in sorted(types):
+        if threat_type == 'scans' and scan_types:
+            reasons.append('scans({0})'.format(','.join(sorted(scan_types))))
+        else:
+            reasons.append(threat_type)
+    return '+'.join(reasons[:2])
 
 # Read logs
 def read_logs():
@@ -1104,9 +1145,37 @@ print('# ASN cache backend: {0}'.format(ASN_CACHE_BACKEND))
 print('# Rule TTL: {0} days ({1} seconds)'.format(int(RULE_TTL) // 86400, RULE_TTL))
 print()
 
+if WHITELISTED_COUNTRY_THREATS:
+    ignored_ips = sum(
+        len(data['ips']) for data in WHITELISTED_COUNTRY_THREATS.values()
+    )
+    log_event(
+        "Observed {0} qualifying threat /24 ranges ({1} suspicious IPs) "
+        "in whitelisted countries; no firewall rules added".format(
+            len(WHITELISTED_COUNTRY_THREATS), ignored_ips
+        )
+    )
+    print('# WHITELISTED COUNTRY ATTACKS (informational only)')
+    for subnet in sorted(WHITELISTED_COUNTRY_THREATS):
+        data = WHITELISTED_COUNTRY_THREATS[subnet]
+        reason = threat_reason(data['ips'])
+        print('# Observed: {0} ({1}, {2}, {3} suspicious IPs; not blocked)'.format(
+            subnet, data['country'], reason, len(data['ips'])
+        ))
+        log_event(
+            "WHITELISTED_COUNTRY {0} | Country: {1} | Threat: {2} | "
+            "IPs: {3} | Action: none".format(
+                subnet, data['country'], reason, len(data['ips'])
+            )
+        )
+    print()
+
 if not threats:
-    log_event("No threats detected", "INFO")
-    print('# No threats detected')
+    message = "No blockable threats detected"
+    if WHITELISTED_COUNTRY_THREATS:
+        message += " (whitelisted-country attacks reported above)"
+    log_event(message, "INFO")
+    print('# ' + message)
     sys.exit(0)
 
 print('# ' + '='*68)
@@ -1120,24 +1189,8 @@ asn_count = defaultdict(int)
 
 for subnet in sorted(threats.keys())[:100]:
     ips = threats[subnet]
-    types = set()
-    scan_types = set()
     ip_count = len(ips)
-    for ip, data in ips:
-        if data.get('404', 0) >= IP_404_THRESHOLD:
-            types.add('404')
-        if data.get('bot', 0) > 0:
-            types.add('bot')
-        if data.get('scans'):
-            types.add('scans')
-        scan_types.update(data.get('scans', {}).keys())
-    reasons = []
-    for threat_type in sorted(types):
-        if threat_type == 'scans' and scan_types:
-            reasons.append('scans({0})'.format(','.join(sorted(scan_types))))
-        else:
-            reasons.append(threat_type)
-    threat_name = '+'.join(reasons[:2])
+    threat_name = threat_reason(ips)
     ip = ips[0][0]
     asn, description, country = get_asn(ip)
     comment = 'Bot:{0}|IPs:{1}|AS{2}|C:{3}|{4}'.format(

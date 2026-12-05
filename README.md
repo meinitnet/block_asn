@@ -106,6 +106,11 @@ downloaded and cached separately, then expanded into CIDRs used by
 exclusions. The variable name is retained for backward compatibility, although
 it now controls more than DACH countries.
 
+Qualifying attacks covered by a country whitelist are still reported in the run
+summary as `WHITELISTED COUNTRY ATTACKS`, including the subnet, country code,
+threat reason, and suspicious-IP count. These entries are informational only;
+no firewall rule is added for them.
+
 The ASN GeoIP country result is not used as the country whitelist source. That
 lookup currently happens after a suspicious `/24` has already been found and
 uses one representative IP, while a result can also be `UNKNOWN`. CIDR zones
