@@ -1,1 +1,323 @@
-# block_asn
+# Block3 Bot Blocker
+
+Block3 Bot Blocker analyzes Apache-style access and error logs, groups suspicious
+IPv4 addresses by `/24`, and optionally applies `iptables` drop rules through a
+dedicated chain. Dry-run mode is the default.
+
+## TL;DR
+
+A `/24` is reported or blocked only when:
+
+1. At least `SUBNET_IP_THRESHOLD` distinct IPs in that `/24` are suspicious
+   (default: `3`).
+2. Each suspicious IP has at least one of:
+   - `IP_404_THRESHOLD` or more `404` responses (default: `10`);
+   - one or more requests matching a dangerous-path pattern;
+   - one or more requests matching a suspicious bot pattern.
+3. The subnet is not covered by `WHITELIST_RANGES` or the enabled country ranges.
+4. The matching log line does not match a legitimate-bot pattern.
+
+In live mode, rules expire after `RULE_TTL` seconds (default: seven days) and
+expired rules are removed on later runs.
+
+## Quick Start
+
+Analyze without changing firewall rules:
+
+```bash
+./block3_bot_blocker.sh
+```
+
+Apply rules:
+
+```bash
+APPLY_RULES=1 sudo -A ./block3_bot_blocker.sh
+```
+
+Use another chain:
+
+```bash
+IPTABLES_CHAIN=MY_BOT_CHAIN APPLY_RULES=1 \
+  sudo -A ./block3_bot_blocker.sh
+```
+
+## Detection Criteria
+
+### 404 hammering
+
+An IPv4 address is suspicious when its matching log lines contain at least
+`IP_404_THRESHOLD` responses with the text form ` 404 `.
+
+### Dangerous paths
+
+The scanner checks requests for these patterns:
+
+| Reason | Examples |
+|---|---|
+| Admin panels | `/admin/`, `/admins/` |
+| Version control | `/.git/`, `/.svn/` |
+| Secrets and config | `/.env`, `/web.config`, `/.aws`, `/wp-config.php` |
+| Databases | `/phpmyadmin`, database or backup `.sql`/`.zip` files |
+| Application endpoints | `/xmlrpc.php`, `/wp-json`, `/actuator` |
+
+### Suspicious bot agents
+
+The bot check matches `curl`, `wget`, `nikto`, `sqlmap`, `nmap`, `masscan`,
+`python-requests`, generic `scanner`/`crawler`/`bot`/`spider` terms, `zap`,
+`nessus`, and `qualys`.
+
+Because detection is log-line pattern matching, use dry-run mode and tune the
+patterns or thresholds for the traffic handled by the server.
+
+## Legitimate Bot Protection
+
+A line matching one of the legitimate-bot patterns is skipped by threat
+detection. Google search crawlers and other conventional search-engine crawlers
+are allowlisted by default. The built-in list also includes common preview and
+monitoring agents:
+
+- Googlebot, Bingbot, Yahoo Slurp, DuckDuckGo, Baiduspider, Yandexbot, AppleBot
+- Facebook, Twitter, LinkedIn, WhatsApp, Slack, Discord, and Telegram preview bots
+- Pingdom, UptimeRobot, PagerDuty, and StatusPage monitoring
+
+Google-hosted AI training, research, and LLM agents are explicitly excluded
+from this allowlist and are evaluated by normal threat detection. This includes
+`Google-Extended`, `Google-CloudVertexBot`, `Google-NotebookLM`,
+`Gemini-Deep-Research`, and `GoogleAgent-Mariner`. Their names are deliberately
+checked before broader crawler or service allowlist patterns.
+
+The matching is case-insensitive and applies to the complete log line.
+
+## `/24` Blocking Decision
+
+Suspicious individual addresses are grouped by their first three IPv4 octets.
+A group is retained only when its distinct-IP count meets
+`SUBNET_IP_THRESHOLD`. The resulting source is `<first-three-octets>.0/24`.
+
+Excluded subnets are never proposed for blocking:
+
+- `WHITELIST_RANGES`, as comma-separated CIDRs;
+- `WHITELIST_COUNTRIES` CIDR zones when `DACH_EXCLUDE=1`.
+
+The default country list is
+`DE,AT,CH,NL,BE,LU,FR,IT,ES,PL,DK,SE,NO,FI,GB,IE`. Each country zone is
+downloaded and cached separately, then expanded into CIDRs used by
+`is_whitelisted()`. Set `DACH_EXCLUDE=0` to disable all downloaded country-zone
+exclusions. The variable name is retained for backward compatibility, although
+it now controls more than DACH countries.
+
+The ASN GeoIP country result is not used as the country whitelist source. That
+lookup currently happens after a suspicious `/24` has already been found and
+uses one representative IP, while a result can also be `UNKNOWN`. CIDR zones
+make the exclusion decision earlier and for the whole proposed subnet.
+
+## iptables Behavior
+
+In live mode, the script:
+
+1. creates `IPTABLES_CHAIN` if needed;
+2. inserts `-j <IPTABLES_CHAIN>` at `INPUT` position 1 if it is not linked;
+3. appends drop rules to the custom chain;
+4. stores rule expiration metadata in SQLite;
+5. removes expired rules when `CLEANUP_RULES=1`;
+6. saves the current rules to `/etc/iptables/rules.v4` after adding rules.
+
+Dry-run output contains copyable `iptables` commands. Existing rules are
+intentionally handled through the tracked subnet and the normal append command;
+review repeated cron usage when operating the firewall manually.
+
+### Block-reason comment schema
+
+Each generated iptables comment uses:
+
+```text
+Bot:<reason>[+<reason>]|IPs:<distinct-ip-count>|AS<asn>|C:<country>|<description>
+```
+
+Fields:
+
+- `Bot`: marker identifying Block3 comments;
+- `reason`: alphabetically sorted detected reason types, limited to the first
+  two: `404`, `scans`, or `bot`;
+- `IPs`: distinct suspicious addresses found in the `/24`;
+- `AS`: ASN returned by lookup;
+- `C`: two-letter country value returned by lookup;
+- `description`: ASN organization description.
+
+Example:
+
+```text
+Bot:404+bot|IPs:3|AS15169|C:US|GOOGLE LLC
+```
+
+Apostrophes are replaced and comments are truncated to 70 characters for
+iptables compatibility. The same schema is documented at the top of
+`block3_bot_blocker.sh`.
+
+## Rule Expiration
+
+Rule metadata is stored beside the ASN database as:
+
+```text
+<ASN_CACHE with .db replaced by _rules.db>
+```
+
+For the default cache, this is:
+
+```text
+/var/cache/apache-ip-scanner/asn_cache_rules.db
+```
+
+The `blocked_rules` table stores the subnet, creation and expiry timestamps,
+ASN, and generated comment. Cleanup queries expired entries, attempts to delete
+each matching firewall rule, and removes tracker entries only after successful
+deletion.
+
+Examples:
+
+```bash
+# Seven-day rules (default)
+RULE_TTL=604800 APPLY_RULES=1 sudo -A ./block3_bot_blocker.sh
+
+# Thirty-day rules
+RULE_TTL=2592000 APPLY_RULES=1 sudo -A ./block3_bot_blocker.sh
+
+# Keep tracking expiration data but disable cleanup
+CLEANUP_RULES=0 APPLY_RULES=1 sudo -A ./block3_bot_blocker.sh
+```
+
+## Logging
+
+Events are appended to:
+
+```text
+/var/log/block3_bot_blocker.log
+```
+
+If that path cannot be written, the shell fallback is:
+
+```text
+/tmp/block3_bot_blocker_<user>.log
+```
+
+Set another path with:
+
+```bash
+BLOCKER_LOG=/var/log/security/block3.log ./block3_bot_blocker.sh
+```
+
+Log lines use:
+
+```text
+[YYYY-MM-DD HH:MM:SS] [LEVEL] message
+```
+
+Levels produced by the embedded Python logger are:
+
+- `INFO`: startup, loaded logs, detected ranges, and summary;
+- `DRY-RUN`: ranges that would be added;
+- `BLOCKED`: ranges successfully added;
+- `ERROR`: validation or creation errors.
+
+Warnings from cache, country-range, ASN, and firewall cleanup operations are
+also written to standard error. Review `BLOCKER_LOG` for scan decisions and the
+process output for warnings.
+
+## Configuration
+
+| Variable | Default | Purpose |
+|---|---:|---|
+| `IPTABLES_CHAIN` | `BOTBLOCK` | Chain name; 1-28 letters, digits, `_`, or `-` |
+| `APPLY_RULES` | `0` | `0` for dry-run, `1` to change iptables |
+| `LOGFILE` | `/var/log/apache2/access.log` | Access log |
+| `ERRORLOG` | `/var/log/apache2/error_log` | Error log |
+| `LOG_LINES` | `1000` | Tail lines from each input; `0` reads all lines |
+| `ASN_CACHE` | `/var/cache/apache-ip-scanner/asn_cache.db` | ASN SQLite cache |
+| `SUBNET_IP_THRESHOLD` | `3` | Distinct suspicious IPs required per `/24` |
+| `IP_404_THRESHOLD` | `10` | 404 responses required to classify one IP |
+| `WHITELIST_RANGES` | `212.77.224.0/19` | Comma-separated never-block CIDRs |
+| `WHITELIST_COUNTRIES` | `DE,AT,CH,NL,BE,LU,FR,IT,ES,PL,DK,SE,NO,FI,GB,IE` | Optional comma-separated country CIDR zones excluded from blocking; set it to an empty value for none |
+| `DACH_EXCLUDE` | `1` | Enable downloaded country CIDR exclusions |
+| `DACH_CACHE` | `/var/cache/apache-ip-scanner/countries` | Country CIDR cache directory |
+| `DACH_CACHE_TTL` | `2592000` | Country zone refresh interval in seconds |
+| `RULE_TTL` | `604800` | Rule lifetime in seconds |
+| `CLEANUP_RULES` | `1` | Remove expired tracked rules |
+| `BLOCKER_LOG` | `/var/log/block3_bot_blocker.log` | Decision log |
+
+Positive integer values are required for the two detection thresholds.
+
+`WHITELIST_COUNTRIES` is optional. Leaving it unset uses the default list.
+Setting it to an empty value disables country CIDR downloads and exclusions
+without changing the explicit CIDRs in `WHITELIST_RANGES`:
+
+```bash
+WHITELIST_COUNTRIES= ./block3_bot_blocker.sh
+```
+
+To use a custom list:
+
+```bash
+WHITELIST_COUNTRIES="DE,NL,FR" ./block3_bot_blocker.sh
+```
+
+## Common Operations
+
+Inspect applied rules:
+
+```bash
+sudo iptables -L BOTBLOCK -n -v --line-numbers
+sudo iptables -L INPUT -n -v --line-numbers
+```
+
+Delete a rule:
+
+```bash
+sudo iptables -D BOTBLOCK <line-number>
+```
+
+Run a daily dry-run report:
+
+```cron
+0 1 * * * root /path/to/block3_bot_blocker.sh >> /var/log/block3-dryrun.log 2>&1
+```
+
+Run and apply daily:
+
+```cron
+0 2 * * * root APPLY_RULES=1 /path/to/block3_bot_blocker.sh
+```
+
+Monitor decisions:
+
+```bash
+tail -f /var/log/block3_bot_blocker.log
+```
+
+## Permissions and Dependencies
+
+Dry-run reads logs and ASN/country caches and does not require iptables privileges.
+Live mode requires root.
+
+Runtime requirements:
+
+- Bash 4+
+- Python 3.4+
+- `iptables`, `iptables-save`, and `tail`
+- Python standard library modules, including `sqlite3`
+- network access to the configured ASN lookup and country-zone sources
+
+`/var/cache/apache-ip-scanner` and the blocker log destination must be writable
+by the intended runtime user.
+
+## Operational Notes
+
+- Start with dry-run and inspect the proposed `/24` ranges.
+- Keep legitimate partner, monitoring, and trusted networks in
+  `WHITELIST_RANGES`.
+- ASN fields may be `UNKNOWN` when lookup is unavailable; this does not by
+  itself prevent a rule.
+- Chain and source values passed to `iptables` are validated or derived from
+  IPv4 log matches.
+- The implementation currently analyzes IPv4 addresses and `/24` blocks only.
+- Firewall persistence depends on the host's firewall management; the script
+  writes `/etc/iptables/rules.v4` after new rules are applied.

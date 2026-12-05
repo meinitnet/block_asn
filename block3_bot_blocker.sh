@@ -1,0 +1,826 @@
+#!/bin/bash
+#
+# Block3 Bot Blocker - All-in-one bot attack detector & iptables integration
+# Python 3.4+ compatible, single file, production-ready
+#
+# Usage:
+#   ./block3_bot_blocker.sh                                    # Dry-run analysis
+#   IPTABLES_CHAIN=CUSTOM APPLY_RULES=1 sudo -A ./block3_bot_blocker.sh   # Apply rules
+#
+# Environment Variables:
+#   IPTABLES_CHAIN     Chain name (default: BOTBLOCK)
+#   APPLY_RULES        0=dry-run, 1=apply (default: 0)
+#   LOGFILE            Apache access log (default: /var/log/apache2/access.log)
+#   ERRORLOG           Apache error log (default: /var/log/apache2/error_log)
+#   LOG_LINES          Lines to analyze (default: 1000)
+#   ASN_CACHE          SQLite cache path (default: /var/cache/apache-ip-scanner/asn_cache.db)
+#   SUBNET_IP_THRESHOLD  Distinct suspicious IPs in a /24 required (default: 3)
+#   IP_404_THRESHOLD   404s from one IP required for it to be suspicious (default: 10)
+#   WHITELIST_RANGES   Comma-separated CIDRs never to block (default: 212.77.224.0/19)
+#   WHITELIST_COUNTRIES Optional comma-separated country codes excluded from blocking.
+#                       Unset: defaults to DE,AT,CH,NL,BE,LU,FR,IT,ES,PL,DK,SE,NO,FI,GB,IE.
+#                       Empty: disables country-based CIDR exclusions.
+#   DACH_EXCLUDE       Enable downloaded country CIDR exclusions (default: 1)
+#   DACH_CACHE         Country zone cache directory (default: /var/cache/apache-ip-scanner/countries)
+#   DACH_CACHE_TTL     Country zone refresh interval in seconds (default: 2592000)
+#   RULE_TTL           Rule time-to-live in seconds (default: 604800 = 7 days)
+#   CLEANUP_RULES      0=no cleanup, 1=remove expired rules (default: 1)
+#   BLOCKER_LOG        Output log file (default: /var/log/block3_bot_blocker.log)
+#
+# Block reason / iptables comment schema:
+#   Bot:<reason>[+<reason>]|IPs:<distinct-ip-count>|AS<asn>|C:<country>|<description>
+#   Reasons: 404 | scans | bot (at most the first two detected reason types)
+#   Example: Bot:404+bot|IPs:3|AS15169|C:US|Company
+#   Comments replace apostrophes and are truncated to 70 characters.
+#
+
+set -e
+
+export IPTABLES_CHAIN="${IPTABLES_CHAIN:-BOTBLOCK}"
+export APPLY_RULES="${APPLY_RULES:-0}"
+export LOGFILE="${LOGFILE:-/var/log/apache2/access.log}"
+export ERRORLOG="${ERRORLOG:-/var/log/apache2/error_log}"
+export LOG_LINES="${LOG_LINES:-1000}"
+export ASN_CACHE="${ASN_CACHE:-/var/cache/apache-ip-scanner/asn_cache.db}"
+export SUBNET_IP_THRESHOLD="${SUBNET_IP_THRESHOLD:-3}"
+export IP_404_THRESHOLD="${IP_404_THRESHOLD:-10}"
+export WHITELIST_RANGES="${WHITELIST_RANGES:-212.77.224.0/19}"
+export WHITELIST_COUNTRIES="${WHITELIST_COUNTRIES-DE,AT,CH,NL,BE,LU,FR,IT,ES,PL,DK,SE,NO,FI,GB,IE}"
+export DACH_EXCLUDE="${DACH_EXCLUDE:-1}"
+export DACH_CACHE="${DACH_CACHE:-/var/cache/apache-ip-scanner/countries}"
+export DACH_CACHE_TTL="${DACH_CACHE_TTL:-2592000}"
+export RULE_TTL="${RULE_TTL:-604800}"
+export CLEANUP_RULES="${CLEANUP_RULES:-1}"
+export BLOCKER_LOG="${BLOCKER_LOG:-/var/log/block3_bot_blocker.log}"
+export DRY_RUN=$([ "$APPLY_RULES" = "1" ] && echo "0" || echo "1")
+
+# Validate numeric thresholds
+if ! [[ "$SUBNET_IP_THRESHOLD" =~ ^[1-9][0-9]*$ ]] || ! [[ "$IP_404_THRESHOLD" =~ ^[1-9][0-9]*$ ]]; then
+    echo "# ERROR: thresholds must be positive integers" >&2
+    exit 1
+fi
+
+# Validate chain name
+if ! [[ "$IPTABLES_CHAIN" =~ ^[A-Za-z0-9_-]{1,28}$ ]]; then
+    echo "# ERROR: Invalid chain name: $IPTABLES_CHAIN" >&2
+    exit 1
+fi
+
+# Check root for live mode
+if [ "$APPLY_RULES" = "1" ] && [ "$EUID" -ne 0 ]; then
+    echo "# ERROR: APPLY_RULES=1 requires root (use: sudo -A $0)" >&2
+    exit 1
+fi
+
+# Create cache dir for both dry-run and live mode
+mkdir -p "$(dirname "$ASN_CACHE")" 2>/dev/null || true
+
+# Setup logging
+LOG_DIR="$(dirname "$BLOCKER_LOG")"
+if [ -w "$LOG_DIR" ] || [ "$LOG_DIR" = "." ]; then
+    mkdir -p "$LOG_DIR" 2>/dev/null || true
+    touch "$BLOCKER_LOG" 2>/dev/null || true
+fi
+
+{
+    echo "# [$(date '+%Y-%m-%d %H:%M:%S')] Block3 Bot Blocker started"
+    echo "# Chain: $IPTABLES_CHAIN | Mode: $([ "$APPLY_RULES" = "1" ] && echo "LIVE" || echo "DRY-RUN")"
+    echo "# Thresholds: 404s=$IP_404_THRESHOLD, IPs/subnet=$SUBNET_IP_THRESHOLD"
+    echo "# ---"
+} >> "$BLOCKER_LOG" 2>/dev/null || {
+    echo "# WARNING: Cannot write to $BLOCKER_LOG, using temp location"
+    export BLOCKER_LOG="/tmp/block3_bot_blocker_$USER.log"
+    touch "$BLOCKER_LOG"
+    {
+        echo "# [$(date '+%Y-%m-%d %H:%M:%S')] Block3 Bot Blocker started (fallback log)"
+        echo "# Chain: $IPTABLES_CHAIN | Mode: $([ "$APPLY_RULES" = "1" ] && echo "LIVE" || echo "DRY-RUN")"
+        echo "# Thresholds: 404s=$IP_404_THRESHOLD, IPs/subnet=$SUBNET_IP_THRESHOLD"
+        echo "# Original log path: /var/log/block3_bot_blocker.log"
+        echo "# ---"
+    } >> "$BLOCKER_LOG"
+}
+
+# Embedded Python script
+python3 << 'PYTHON_SCRIPT'
+from __future__ import print_function
+import os, re, sys, json, time, sqlite3, subprocess
+import ipaddress
+from datetime import datetime, timedelta
+from collections import defaultdict
+try:
+    from threading import Lock
+except:
+    from dummy_threading import Lock
+
+# Config
+IPTABLES_CHAIN = os.environ.get("IPTABLES_CHAIN", "BOTBLOCK")
+APPLY_RULES = os.environ.get("APPLY_RULES", "0") == "1"
+DRY_RUN = not APPLY_RULES
+LOGFILE = os.environ.get("LOGFILE", "/var/log/apache2/access.log")
+ERRORLOG = os.environ.get("ERRORLOG", "/var/log/apache2/error_log")
+LOG_LINES = int(os.environ.get("LOG_LINES", "1000"))
+ASN_CACHE = os.environ.get("ASN_CACHE", "/var/cache/apache-ip-scanner/asn_cache.db")
+SUBNET_IP_THRESHOLD = int(os.environ.get("SUBNET_IP_THRESHOLD", "3"))
+IP_404_THRESHOLD = int(os.environ.get("IP_404_THRESHOLD", "10"))
+WHITELIST_RANGES = [
+    item.strip() for item in os.environ.get("WHITELIST_RANGES", "").split(',')
+    if item.strip()
+]
+WHITELIST_COUNTRIES = [
+    item.strip().lower()
+    for item in os.environ.get("WHITELIST_COUNTRIES", "").split(',')
+    if re.match(r'^[A-Za-z]{2}$', item.strip())
+]
+DACH_EXCLUDE = os.environ.get("DACH_EXCLUDE", "1") == "1"
+DACH_CACHE = os.environ.get("DACH_CACHE", "/var/cache/apache-ip-scanner/countries")
+DACH_CACHE_TTL = int(os.environ.get("DACH_CACHE_TTL", "2592000"))
+RULE_TTL = int(os.environ.get("RULE_TTL", "604800"))
+CLEANUP_RULES = os.environ.get("CLEANUP_RULES", "1") == "1"
+BLOCKER_LOG = os.environ.get("BLOCKER_LOG", "/var/log/block3_bot_blocker.log")
+
+def log_event(msg, level="INFO"):
+    """Log event to both stdout and /var/log/block3_bot_blocker.log"""
+    timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    log_line = "[{0}] [{1}] {2}".format(timestamp, level, msg)
+    print(log_line)
+    try:
+        with open(BLOCKER_LOG, 'a') as f:
+            f.write(log_line + '\n')
+    except IOError:
+        pass
+
+# Threat patterns
+DANGEROUS_SCANS = [
+    (r'/admin[s]?/', 'Admin'), (r'/\.git/', 'Git'), (r'/\.svn/', 'SVN'),
+    (r'/\.env', 'Env'), (r'/wp-config\.php', 'WPConfig'), (r'/web\.config', 'WebConfig'),
+    (r'/\.aws', 'AWS'), (r'/phpmyadmin', 'PhpMyAdmin'), (r'/xmlrpc\.php', 'XMLRPC'),
+    (r'/wp-json', 'WPJson'), (r'/actuator', 'SpringBoot'), (r'/(db|backup)\.(sql|zip)', 'Backup'),
+]
+BOT_AGENTS = [r'curl', r'wget', r'nikto', r'sqlmap', r'nmap', r'masscan', r'python-requests',
+              r'scanner', r'crawler', r'bot', r'spider', r'zap', r'nessus', r'qualys']
+
+# Search and service crawlers that are allowed by default.
+LEGIT_BOTS = [
+    r'Googlebot',           # Google search crawler
+    r'bingbot',             # Bing search crawler
+    r'Slurp',               # Yahoo search crawler
+    r'DuckDuckGo',          # DuckDuckGo search crawler
+    r'Baiduspider',         # Baidu search crawler
+    r'Yandexbot',           # Yandex search crawler
+    r'AppleBot',            # Apple search crawler
+    r'facebookexternalhit', # Facebook link scraper
+    r'Twitterbot',          # Twitter link scraper
+    r'LinkedInBot',         # LinkedIn link scraper
+    r'WhatsApp',            # WhatsApp link previews
+    r'Slack',               # Slack link previews
+    r'Discord',             # Discord link previews
+    r'Telegram',            # Telegram link previews
+    r'Pingdom',             # Pingdom uptime monitor
+    r'UptimeRobot',         # UptimeRobot monitor
+    r'Pagerduty',           # PagerDuty incident response
+    r'StatusPage',          # StatusPage.io monitoring
+]
+
+# AI-training/research agents must not be trusted through a GoogleBot substring,
+# a broad "bot" token, or the service crawler whitelist.
+AI_BOT_AGENTS = [
+    r'Google-Extended',
+    r'Google-CloudVertexBot',
+    r'Google-NotebookLM',
+    r'Gemini-Deep-Research',
+    r'GoogleAgent-Mariner',
+]
+
+# SQLite cache
+cache_lock = Lock()
+
+class RuleTracker:
+    """Track iptables rules with creation timestamps for expiration management."""
+    def __init__(self, db_path):
+        self.db_path = db_path
+        self._init_db()
+    
+    def _init_db(self):
+        try:
+            os.makedirs(os.path.dirname(self.db_path) or '.', exist_ok=True)
+            conn = sqlite3.connect(self.db_path, timeout=5)
+            conn.execute('PRAGMA journal_mode=WAL')
+            conn.execute('''CREATE TABLE IF NOT EXISTS blocked_rules
+                (subnet TEXT PRIMARY KEY, created_at REAL, expires_at REAL, 
+                 asn TEXT, comment TEXT)''')
+            conn.execute('CREATE INDEX IF NOT EXISTS idx_exp_rules ON blocked_rules(expires_at)')
+            conn.commit()
+            conn.close()
+        except Exception as error:
+            print('# WARNING: Could not initialize rule tracker {0}: {1}'.format(
+                self.db_path, error
+            ), file=sys.stderr)
+    
+    def add_rule(self, subnet, asn, comment, ttl):
+        """Record a new blocked subnet."""
+        try:
+            conn = sqlite3.connect(self.db_path, timeout=5)
+            now = time.time()
+            conn.execute(
+                'INSERT OR REPLACE INTO blocked_rules (subnet, created_at, expires_at, asn, comment) '
+                'VALUES (?, ?, ?, ?, ?)',
+                (subnet, now, now + ttl, asn, comment)
+            )
+            conn.commit()
+            conn.close()
+        except Exception as error:
+            print('# WARNING: Could not track rule {0}: {1}'.format(subnet, error), file=sys.stderr)
+    
+    def get_expired_rules(self):
+        """Get list of rules that have expired."""
+        try:
+            conn = sqlite3.connect(self.db_path, timeout=5)
+            cursor = conn.execute(
+                'SELECT subnet FROM blocked_rules WHERE expires_at < ?',
+                (time.time(),)
+            )
+            expired = [row[0] for row in cursor.fetchall()]
+            conn.close()
+            return expired
+        except: return []
+    
+    def remove_rule(self, subnet):
+        """Remove tracking for a rule."""
+        try:
+            conn = sqlite3.connect(self.db_path, timeout=5)
+            conn.execute('DELETE FROM blocked_rules WHERE subnet = ?', (subnet,))
+            conn.commit()
+            conn.close()
+        except: pass
+    
+    def get_rule_age(self, subnet):
+        """Get age of a rule in seconds."""
+        try:
+            conn = sqlite3.connect(self.db_path, timeout=5)
+            cursor = conn.execute(
+                'SELECT created_at FROM blocked_rules WHERE subnet = ?',
+                (subnet,)
+            )
+            row = cursor.fetchone()
+            conn.close()
+            if row:
+                return time.time() - row[0]
+        except: pass
+        return 0
+
+class ASNCache:
+    def __init__(self, db_path):
+        self.db_path = db_path
+        self.cache = {}
+        self._init_db()
+        self._load()
+    def _init_db(self):
+        try:
+            os.makedirs(os.path.dirname(self.db_path) or '.', exist_ok=True)
+            conn = sqlite3.connect(self.db_path, timeout=5)
+            conn.execute('PRAGMA journal_mode=WAL')
+            conn.execute('''CREATE TABLE IF NOT EXISTS asn_data
+                (ip TEXT PRIMARY KEY, asn TEXT, company TEXT, timestamp REAL, expires_at REAL)''')
+            columns = [row[1] for row in conn.execute('PRAGMA table_info(asn_data)')]
+            if 'country' not in columns:
+                conn.execute('ALTER TABLE asn_data ADD COLUMN country TEXT')
+            conn.execute('CREATE INDEX IF NOT EXISTS idx_exp ON asn_data(expires_at)')
+            conn.commit()
+            conn.close()
+        except Exception as error:
+            print('# WARNING: Could not initialize ASN cache {0}: {1}'.format(
+                self.db_path, error
+            ), file=sys.stderr)
+    def _load(self):
+        try:
+            conn = sqlite3.connect(self.db_path, timeout=5)
+            for ip, asn, company, country, ts in conn.execute('SELECT ip,asn,company,country,timestamp FROM asn_data WHERE expires_at > ?', (time.time(),)):
+                self.cache[ip] = {'asn': asn, 'company': company, 'country': country, 'ts': ts}
+            conn.close()
+        except: pass
+    def get(self, ip):
+        cached = self.cache.get(ip, {})
+        if not cached:
+            return {}
+        age = time.time() - cached.get('ts', 0)
+        asn = str(cached.get('asn', 'UNKNOWN')).upper()
+        company = str(cached.get('company', 'UNKNOWN')).upper()
+        country = str(cached.get('country', 'UNKNOWN')).upper()
+        if asn == 'UNKNOWN' or company == 'UNKNOWN' or country == 'UNKNOWN':
+            self.cache.pop(ip, None)
+            try:
+                conn = sqlite3.connect(self.db_path, timeout=5)
+                conn.execute('DELETE FROM asn_data WHERE ip = ?', (ip,))
+                conn.commit()
+                conn.close()
+            except: pass
+            return {}
+        ttl = 30*24*3600
+        if age >= ttl:
+            self.cache.pop(ip, None)
+            return {}
+        return cached
+    def set(self, ip, asn, company, country):
+        incomplete = (
+            str(asn).upper() == 'UNKNOWN'
+            or str(company).upper() == 'UNKNOWN'
+            or str(country).upper() == 'UNKNOWN'
+        )
+        if incomplete:
+            self.cache.pop(ip, None)
+            try:
+                conn = sqlite3.connect(self.db_path, timeout=5)
+                conn.execute('DELETE FROM asn_data WHERE ip = ?', (ip,))
+                conn.commit()
+                conn.close()
+            except: pass
+            return
+        with cache_lock:
+            self.cache[ip] = {'asn': asn, 'company': company, 'country': country, 'ts': time.time()}
+            try:
+                conn = sqlite3.connect(self.db_path, timeout=5)
+                ttl = 30*24*3600
+                conn.execute('INSERT OR REPLACE INTO asn_data'
+                             '(ip,asn,company,timestamp,expires_at,country)'
+                             'VALUES (?,?,?,?,?,?)',
+                             (ip, asn, company, time.time(), time.time() + ttl, country))
+                conn.commit()
+                conn.close()
+            except Exception as error:
+                print('# WARNING: Could not cache ASN result for {0}: {1}'.format(
+                    ip, error
+                ), file=sys.stderr)
+
+asn_cache = ASNCache(ASN_CACHE)
+
+# Country exclusions
+def download_country_ranges():
+    if not DACH_EXCLUDE or not WHITELIST_COUNTRIES:
+        return
+    try:
+        os.makedirs(DACH_CACHE)
+    except OSError:
+        pass
+    import urllib.request
+    for country in WHITELIST_COUNTRIES:
+        filename = os.path.join(DACH_CACHE, country + ".zone")
+        refresh = True
+        if os.path.isfile(filename):
+            if time.time() - os.path.getmtime(filename) < DACH_CACHE_TTL:
+                refresh = False
+        if not refresh:
+            continue
+        url = "https://www.ipdeny.com/ipblocks/data/countries/" + country + ".zone"
+        try:
+            request = urllib.request.Request(
+                url, headers={"User-Agent": "Apache-IP-Scanner/1.0"}
+            )
+            response = urllib.request.urlopen(request, timeout=15)
+            content = response.read()
+            response.close()
+            with open(filename, "wb") as handle:
+                handle.write(content)
+        except Exception as error:
+            print("# WARNING: Could not update " + country.upper() + " ranges: " + str(error))
+
+def load_country_ranges():
+    ranges = []
+    if not DACH_EXCLUDE or not WHITELIST_COUNTRIES:
+        return ranges
+    download_country_ranges()
+    for country in WHITELIST_COUNTRIES:
+        filename = os.path.join(DACH_CACHE, country + ".zone")
+        if not os.path.isfile(filename):
+            continue
+        try:
+            with open(filename, "rb") as handle:
+                for line in handle:
+                    cidr = line.strip().decode("ascii", "ignore")
+                    if cidr:
+                        ranges.append(cidr)
+        except IOError:
+            pass
+    return ranges
+
+COUNTRY_RANGES = load_country_ranges()
+
+# Iptables functions
+def validate_chain(name):
+    return bool(re.match(r'^[A-Za-z0-9_-]{1,28}$', name))
+
+def chain_exists(name):
+    try:
+        return subprocess.call(['iptables', '-L', name, '-n'], stdout=subprocess.PIPE, stderr=subprocess.PIPE) == 0
+    except: return False
+
+def chain_linked_to_input(name):
+    """Check if custom chain is already linked in INPUT chain."""
+    try:
+        output = subprocess.check_output(['iptables', '-L', 'INPUT', '-n'], stderr=subprocess.PIPE)
+        return name.encode() in output
+    except: return False
+
+def create_chain(name):
+    """
+    Create a custom iptables chain and link it to INPUT chain.
+    
+    Usage:
+        create_chain('BOTBLOCK')  # Creates BOTBLOCK chain and links to INPUT
+    
+    Args:
+        name (str): Chain name (1-28 chars, alphanumeric, dash, underscore)
+    
+    Returns:
+        bool: True if chain created/exists and is linked to INPUT, False otherwise
+    
+    Security:
+        - Validates chain name before execution (prevents injection)
+        - Legitimate bot traffic (Googlebot, Bingbot, etc.) is NOT blocked
+        - User-Agent filtering is case-insensitive and pattern-based
+        - Whitelist checked before blocking entire /24 ranges
+    """
+    if not validate_chain(name):
+        return False
+    
+    # Create chain if it doesn't exist
+    if not chain_exists(name):
+        try:
+            if subprocess.call(['iptables', '-N', name], stdout=subprocess.PIPE, stderr=subprocess.PIPE) != 0:
+                return False
+        except:
+            return False
+    
+    # Link chain to INPUT if not already linked (insert at line 1 for priority)
+    if not chain_linked_to_input(name):
+        try:
+            # Insert at position 1 to process before other INPUT rules
+            if subprocess.call(['iptables', '-I', 'INPUT', '1', '-j', name], 
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE) != 0:
+                return False
+        except:
+            return False
+    
+    return True
+
+def add_rule(chain, ip, comment):
+    try:
+        comment = comment.replace("'", "`")[:70]
+        source = ip if '/' in ip else ip+'/32'
+        return subprocess.call(['iptables', '-A', chain, '-s', source, '-m', 'comment',
+                              '--comment', comment, '-j', 'DROP'], stdout=subprocess.PIPE, stderr=subprocess.PIPE) == 0
+    except: return False
+
+def save_rules():
+    try:
+        with open('/etc/iptables/rules.v4', 'w') as f:
+            subprocess.check_call(['iptables-save'], stdout=f, stderr=subprocess.PIPE)
+        return True
+    except: return False
+
+def delete_rule(chain, ip):
+    """Delete a specific rule from iptables chain."""
+    try:
+        source = ip if '/' in ip else ip+'/32'
+        return subprocess.call(['iptables', '-D', chain, '-s', source, '-j', 'DROP'],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE) == 0
+    except: return False
+
+def cleanup_expired_rules(chain, tracker, rule_ttl):
+    """Remove expired rules from iptables chain."""
+    expired = tracker.get_expired_rules()
+    if not expired:
+        return 0
+    
+    removed_count = 0
+    for subnet in expired:
+        if delete_rule(chain, subnet):
+            tracker.remove_rule(subnet)
+            removed_count += 1
+            print('# Removed expired rule: {0}'.format(subnet))
+        else:
+            print('# WARNING: Could not remove expired rule: {0}'.format(subnet), file=sys.stderr)
+    
+    return removed_count
+
+# Detection functions
+def is_legitimate_bot(user_agent):
+    """Allowlisted crawler/service patterns, excluding AI crawler products."""
+    if not user_agent:
+        return False
+    for bot in AI_BOT_AGENTS:
+        if re.search(bot, user_agent, re.I):
+            return False
+    for bot in LEGIT_BOTS:
+        if re.search(bot, user_agent, re.I):
+            return True
+    return False
+
+def is_whitelisted(subnet):
+    try:
+        network = ipaddress.ip_network(subnet, strict=False)
+    except ValueError:
+        return False
+    for cidr in WHITELIST_RANGES + COUNTRY_RANGES:
+        try:
+            allowed = ipaddress.ip_network(cidr, strict=False)
+            if network.overlaps(allowed):
+                return True
+        except ValueError:
+            continue
+    return False
+
+def detect_threats(logs):
+    threats = defaultdict(dict)
+    for line in logs:
+        # Skip if request is from a legitimate bot
+        if is_legitimate_bot(line):
+            continue
+        
+        # 404 hammering
+        if ' 404 ' in line:
+            m = re.search(r'(\d+\.\d+\.\d+\.\d+)', line)
+            if m: threats[m.group(1)].setdefault('404', 0); threats[m.group(1)]['404'] += 1
+        # Dangerous scans
+        for pat, name in DANGEROUS_SCANS:
+            if re.search(pat, line, re.I):
+                m = re.search(r'(\d+\.\d+\.\d+\.\d+)', line)
+                if m: threats[m.group(1)].setdefault('scans', {})[name] = threats[m.group(1)].get('scans', {}).get(name, 0) + 1
+        # Bot agents (but not legitimate bots)
+        for pat in BOT_AGENTS + AI_BOT_AGENTS:
+            if re.search(pat, line, re.I):
+                m = re.search(r'(\d+\.\d+\.\d+\.\d+)', line)
+                if m: threats[m.group(1)].setdefault('bot', 0); threats[m.group(1)]['bot'] += 1
+    
+    # A /24 block is based on several distinct suspicious IPs, not one 404.
+    suspicious = {
+        ip: data for ip, data in threats.items()
+        if data.get('404', 0) >= IP_404_THRESHOLD
+        or data.get('scans')
+        or data.get('bot', 0) > 0
+    }
+    subnets = defaultdict(list)
+    for ip, data in suspicious.items():
+        subnet = '.'.join(ip.split('.')[:3]) + '.0/24'
+        subnets[subnet].append((ip, data))
+    return {
+        subnet: ips for subnet, ips in subnets.items()
+        if len(ips) >= SUBNET_IP_THRESHOLD and not is_whitelisted(subnet)
+    }
+
+# Read logs
+def read_logs():
+    logs = []
+    for path in [LOGFILE, ERRORLOG]:
+        if not os.path.isfile(path): continue
+        try:
+            if LOG_LINES > 0:
+                p = subprocess.Popen(['tail', '-n', str(LOG_LINES), path], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                logs.extend([l.decode('utf-8', 'replace') for l in p.stdout])
+                p.wait()
+            else:
+                with open(path) as f: logs.extend(f.readlines())
+        except: pass
+    return logs
+
+# ASN lookup
+def get_asn(ip):
+    cached = asn_cache.get(ip)
+    if cached:
+        return (
+            cached.get('asn', 'UNKNOWN'),
+            cached.get('company', 'UNKNOWN'),
+            cached.get('country', 'UNKNOWN')
+        )
+
+    asn = None
+    company = None
+    country = None
+    body = ''
+    curl_error = ''
+
+    # geoip.omc.net requires a curl-style User-Agent to return its ASN text.
+    try:
+        import urllib.parse
+        url = 'https://geoip.omc.net/?' + urllib.parse.quote(ip)
+        process = subprocess.Popen(
+            ['curl', '-4', '-L', '-fsS',
+             '--retry', '3', '--retry-delay', '1',
+             '--connect-timeout', '5', '--max-time', '20',
+             '-H', 'Accept: text/plain, text/html, */*',
+             '-A', 'curl/8.0',
+             url],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE
+        )
+        stdout, stderr = process.communicate()
+        curl_error = stderr.decode('utf-8', 'replace').strip()
+        if process.returncode == 0:
+            body = stdout.decode('utf-8', 'replace').strip()
+    except Exception as error:
+        curl_error = str(error)
+
+    if body:
+        asn_match = re.search(r'(?im)^ASN\s*:\s*(\d{1,10})\s*$', body)
+        description_match = re.search(r'(?im)^Description\s*:\s*(.+?)\s*$', body)
+        country_match = re.search(r'(?im)^Country\s*:\s*([A-Za-z]{2})\s*$', body)
+
+        if asn_match:
+            asn = asn_match.group(1)
+        if description_match:
+            company = re.sub(r'\s+', ' ', description_match.group(1)).strip()
+        if country_match:
+            country = country_match.group(1).upper()
+
+        # Fallback for plain text where labels contain extra punctuation.
+        if not asn:
+            asn_match = re.search(r'(?i)\bAS(?:N)?\s*[:=]\s*(?:AS\s*)?(\d{1,10})\b', body)
+            if asn_match:
+                asn = asn_match.group(1)
+
+    if body and curl_error:
+        # Curl can return stderr warnings even with a successful response.
+        curl_error = ''
+
+    if not body:
+        print('# WARNING: geoip.omc.net lookup returned no response for {0}: {1}'.format(
+            ip, curl_error or 'empty response'
+        ), file=sys.stderr)
+
+    # Team Cymru DNS TXT is a fallback only; OMC remains authoritative.
+    if not asn:
+        try:
+            reversed_ip = '.'.join(reversed(ip.split('.')))
+            process = subprocess.Popen(
+                ['dig', '+time=3', '+tries=1', '+short', 'TXT',
+                 reversed_ip + '.origin.asn.cymru.com'],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE
+            )
+            stdout, stderr = process.communicate()
+            if process.returncode == 0 and stdout:
+                answer = stdout.decode('utf-8', 'replace').strip()
+                chunks = re.findall(r'"((?:[^"\\]|\\.)*)"', answer)
+                answer = ''.join(chunks) if chunks else answer.strip('"')
+                fields = [field.strip() for field in answer.split('|')]
+                if len(fields) >= 3:
+                    asn = fields[0] if fields[0].isdigit() else None
+                    if fields[2]:
+                        country = fields[2].upper()
+                    if asn and not company:
+                        name_process = subprocess.Popen(
+                            ['dig', '+time=3', '+tries=1', '+short', 'TXT',
+                             'AS' + asn + '.asn.cymru.com'],
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE
+                        )
+                        name_stdout, name_stderr = name_process.communicate()
+                        if name_process.returncode == 0 and name_stdout:
+                            name_answer = name_stdout.decode('utf-8', 'replace').strip()
+                            name_chunks = re.findall(r'"((?:[^"\\]|\\.)*)"', name_answer)
+                            name_answer = ''.join(name_chunks) if name_chunks else name_answer.strip('"')
+                            name_fields = [field.strip() for field in name_answer.split('|')]
+                            if len(name_fields) >= 5:
+                                company = name_fields[4]
+        except Exception:
+            pass
+
+    if not asn:
+        asn = 'UNKNOWN'
+        company = company or 'UNKNOWN'
+        country = country or 'UNKNOWN'
+    else:
+        company = company or 'UNKNOWN'
+        country = country or 'UNKNOWN'
+
+    asn_cache.set(ip, asn, company, country)
+    return asn, company, country
+
+# Main
+print('# ' + '='*68)
+print('# Bot Attack Detector & Blocker')
+print('# Mode:', 'APPLY RULES' if not DRY_RUN else 'DRY RUN')
+print('# Chain:', IPTABLES_CHAIN)
+print('# ' + '='*68)
+print()
+log_event("Block3 Bot Blocker started | Mode: {0} | Chain: {1}".format('LIVE' if not DRY_RUN else 'DRY-RUN', IPTABLES_CHAIN))
+
+if not validate_chain(IPTABLES_CHAIN):
+    log_event("ERROR: Invalid chain name", "ERROR")
+    print('# ERROR: Invalid chain name', file=sys.stderr); sys.exit(1)
+
+if not DRY_RUN and not create_chain(IPTABLES_CHAIN):
+    log_event("ERROR: Cannot create chain", "ERROR")
+    print('# ERROR: Cannot create chain', file=sys.stderr); sys.exit(1)
+
+rule_tracker = RuleTracker(ASN_CACHE.replace('.db', '_rules.db'))
+
+# Cleanup expired rules if enabled
+expired_removed = 0
+if not DRY_RUN and CLEANUP_RULES:
+    expired_removed = cleanup_expired_rules(IPTABLES_CHAIN, rule_tracker, RULE_TTL)
+    if expired_removed > 0:
+        log_event("Cleaned up {0} expired rules".format(expired_removed))
+        print('# Cleaned up {0} expired rules'.format(expired_removed))
+        print()
+
+logs = read_logs()
+print('# Loaded {0} log lines'.format(len(logs)))
+log_event("Loaded {0} log lines from {1}".format(len(logs), LOGFILE))
+
+threats = detect_threats(logs)
+print('# Found {0} threat /24 ranges'.format(len(threats)))
+log_event("Found {0} threat /24 ranges | Threshold: {1}+ IPs per subnet | TTL: {2} days".format(
+    len(threats), SUBNET_IP_THRESHOLD, int(RULE_TTL) // 86400
+))
+
+print('# Required distinct suspicious IPs per /24: {0}'.format(SUBNET_IP_THRESHOLD))
+print('# Whitelist: {0}'.format(', '.join(WHITELIST_RANGES) or 'none'))
+print('# Country CIDR exclusions: {0} ({1} loaded CIDRs; {2})'.format(
+    'enabled' if DACH_EXCLUDE and WHITELIST_COUNTRIES else 'disabled',
+    len(COUNTRY_RANGES),
+    ', '.join(country.upper() for country in WHITELIST_COUNTRIES) or 'none'
+))
+print('# Legitimate bots protected: {0} patterns (Googlebot, Bingbot, etc)'.format(len(LEGIT_BOTS)))
+print('# Rule TTL: {0} days ({1} seconds)'.format(int(RULE_TTL) // 86400, RULE_TTL))
+print()
+
+if not threats:
+    log_event("No threats detected", "INFO")
+    print('# No threats detected')
+    sys.exit(0)
+
+print('# ' + '='*68)
+print('# IPTABLES RULES')
+print('# ' + '='*68)
+print()
+
+rules = 0
+asn_count = defaultdict(int)
+
+for subnet in sorted(threats.keys())[:100]:
+    ips = threats[subnet]
+    types = set()
+    ip_count = len(ips)
+    for ip, data in ips:
+        types.update(k for k in data.keys() if data[k])
+    threat_name = '+'.join(sorted(types)[:2])
+    ip = ips[0][0]
+    asn, description, country = get_asn(ip)
+    comment = 'Bot:{0}|IPs:{1}|AS{2}|C:{3}|{4}'.format(
+        threat_name, ip_count, asn, country, description
+    )
+    
+    if DRY_RUN:
+        log_event("WOULD_ADD {0} | Threat: {1} | IPs: {2} | ASN: {3} | Country: {4}".format(
+            subnet, threat_name, ip_count, asn, country
+        ), "DRY-RUN")
+        print('# Would add range: {0} ({1}, {2} suspicious IPs)'.format(subnet, threat_name, ip_count))
+        print('# sudo iptables -A {0} -s {1} -m comment --comment \'{2}\' -j DROP'.format(IPTABLES_CHAIN, subnet, comment[:70]))
+        print()
+    else:
+        if add_rule(IPTABLES_CHAIN, subnet, comment):
+            rule_tracker.add_rule(subnet, asn, comment[:70], int(RULE_TTL))
+            log_event("BLOCKED {0} | Threat: {1} | IPs: {2} | ASN: {3} | Country: {4}".format(
+                subnet, threat_name, ip_count, asn, country
+            ), "BLOCKED")
+            rules += 1
+    
+    asn_count[asn] += 1
+
+print('# ' + '='*68)
+print('# ASN-LEVEL THREATS')
+print('# ' + '='*68)
+print()
+for asn, count in sorted(asn_count.items(), key=lambda x: x[1], reverse=True)[:5]:
+    print('# ASN {0}: {1} malicious IPs'.format(asn, count))
+print()
+
+print('# ' + '='*68)
+print('# SUMMARY')
+print('# ' + '='*68)
+print('# Total /24 ranges: {0}'.format(len(threats)))
+print('# Rules applied: {0}'.format(rules if not DRY_RUN else len(threats)))
+print('# Expired rules removed: {0}'.format(expired_removed if not DRY_RUN else 0))
+print('# Mode: {0}'.format('LIVE' if not DRY_RUN else 'DRY RUN'))
+print()
+
+log_event("Summary | Total ranges: {0} | Rules applied: {1} | Expired removed: {2}".format(
+    len(threats), rules if not DRY_RUN else 0, expired_removed if not DRY_RUN else 0
+))
+
+if not DRY_RUN and rules > 0:
+    if save_rules(): print('# Rules saved to /etc/iptables/rules.v4')
+    print('# Chain {0} linked to INPUT (line 1) for packet processing priority'.format(IPTABLES_CHAIN))
+    print('# To view: sudo iptables -L {0} -n -v'.format(IPTABLES_CHAIN))
+    print('# To view INPUT chain: sudo iptables -L INPUT -n -v --line-numbers')
+    if CLEANUP_RULES == '1':
+        print('# Automatic cleanup enabled: rules expire after {0} days'.format(int(RULE_TTL) // 86400))
+elif DRY_RUN:
+    print('# To apply: APPLY_RULES=1 sudo -A {0}'.format(sys.argv[0]))
+    print('# This will create chain {0} and link it to INPUT (position 1)'.format(IPTABLES_CHAIN))
+    print('# Rules will automatically expire after {0} days (configurable via RULE_TTL)'.format(int(RULE_TTL) // 86400))
+print()
+print('# Done')
+PYTHON_SCRIPT
+
+exit $?

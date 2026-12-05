@@ -1,0 +1,1198 @@
+#!/bin/bash
+
+# ------------------------------------------------------------
+# Apache / ModSecurity IP scanner
+# Python 3.4 compatible
+# Report only - does NOT execute iptables rules
+# ------------------------------------------------------------
+
+LOGFILE="/var/log/apache2/access.log"
+ERRORLOG="/var/log/apache2/error_log"
+
+# iptables chain to inspect and target (e.g. sshguard, INPUT, custom chain)
+IPTABLES_CHAIN="sshguard"
+
+# Keep the chain name safe for iptables and generated shell commands.
+if [[ ! "$IPTABLES_CHAIN" =~ ^[A-Za-z0-9_-]{1,28}$ ]]; then
+    echo "ERROR: Invalid iptables chain name: $IPTABLES_CHAIN" >&2
+    exit 1
+fi
+
+# Fallback for systems using error_log
+[ -f "$ERRORLOG" ] || ERRORLOG="/var/log/apache2/error_log"
+
+# 0 = scan complete log; otherwise scan last N lines
+LOG_LINES=1000
+
+# Aggregate by IPv4 /24
+NETMASK=24
+
+# More than this many unique IPs in a /24
+THRESHOLD=5
+
+# Explicit network exclusion
+EXCLUDE_NETWORK="212.77.224.0/19"
+
+# Cache
+CACHE_DIR="/var/cache/apache-ip-scanner"
+ASN_CACHE="$CACHE_DIR/asn_cache.db"
+DACH_CACHE="$CACHE_DIR/dach"
+
+mkdir -p "$CACHE_DIR" "$DACH_CACHE"
+
+export LOGFILE ERRORLOG LOG_LINES NETMASK THRESHOLD IPTABLES_CHAIN
+export EXCLUDE_NETWORK ASN_CACHE DACH_CACHE
+
+python3.4 <<'PYTHON'
+import os
+import re
+import sys
+import json
+import time
+import ipaddress
+import subprocess
+import urllib.request
+import urllib.parse
+from datetime import datetime, timedelta
+from bisect import bisect_right
+
+# ------------------------------------------------------------
+# Configuration
+# ------------------------------------------------------------
+
+LOGFILE = os.environ["LOGFILE"]
+ERRORLOG = os.environ["ERRORLOG"]
+LOG_LINES = int(os.environ["LOG_LINES"])
+NETMASK = int(os.environ["NETMASK"])
+THRESHOLD = int(os.environ["THRESHOLD"])
+IPTABLES_CHAIN = os.environ["IPTABLES_CHAIN"]
+
+EXCLUDE_NETWORK = os.environ["EXCLUDE_NETWORK"]
+ASN_CACHE = os.environ["ASN_CACHE"]
+DACH_CACHE = os.environ["DACH_CACHE"]
+
+CACHE_TTL = 30 * 24 * 60 * 60
+FAILED_CACHE_TTL = 60
+DACH_CACHE_TTL = 7 * 24 * 60 * 60
+
+NOW_UTC = datetime.utcnow()
+CUTOFF_UTC = NOW_UTC - timedelta(hours=1)
+NOW_LOCAL = datetime.now()
+CUTOFF_LOCAL = NOW_LOCAL - timedelta(hours=1)
+
+# ------------------------------------------------------------
+# General helpers
+# ------------------------------------------------------------
+
+def decode_line(line):
+    if isinstance(line, bytes):
+        return line.decode("utf-8", "replace")
+    return line
+
+
+def open_log(filename):
+    if not os.path.isfile(filename):
+        print("WARNING: Log file not found: " + filename)
+        return None, None
+
+    if LOG_LINES > 0:
+        process = subprocess.Popen(
+            ["tail", "-n", str(LOG_LINES), filename],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL
+        )
+        return process.stdout, process
+
+    return open(filename, "rb"), None
+
+
+def close_log(stream, process):
+    if stream:
+        stream.close()
+
+    if process:
+        process.wait()
+
+
+def load_json(filename):
+    try:
+        with open(filename, "r") as handle:
+            return json.load(handle)
+    except Exception:
+        return {}
+
+
+def save_json(filename, data):
+    temporary = filename + ".tmp"
+
+    try:
+        with open(temporary, "w") as handle:
+            json.dump(data, handle, sort_keys=True)
+
+        os.rename(temporary, filename)
+
+    except Exception as error:
+        print("WARNING: Could not save cache: " + str(error))
+
+
+# ------------------------------------------------------------
+# DACH network exclusions
+# ------------------------------------------------------------
+
+def download_dach_ranges():
+    countries = ["de", "at", "ch"]
+
+    for country in countries:
+        filename = os.path.join(DACH_CACHE, country + ".zone")
+
+        refresh = True
+
+        if os.path.isfile(filename):
+            age = time.time() - os.path.getmtime(filename)
+            if age < DACH_CACHE_TTL:
+                refresh = False
+
+        if not refresh:
+            continue
+
+        url = (
+            "https://www.ipdeny.com/ipblocks/data/"
+            "countries/" + country + ".zone"
+        )
+
+        try:
+            request = urllib.request.Request(
+                url,
+                headers={"User-Agent": "Apache-IP-Scanner/1.0"}
+            )
+
+            response = urllib.request.urlopen(request, timeout=15)
+            content = response.read()
+            response.close()
+
+            with open(filename, "wb") as handle:
+                handle.write(content)
+
+        except Exception as error:
+            print(
+                "WARNING: Could not update " + country.upper() +
+                " ranges: " + str(error)
+            )
+
+
+def load_network_ranges():
+    ranges = []
+
+    for country in ["de", "at", "ch"]:
+        filename = os.path.join(DACH_CACHE, country + ".zone")
+
+        if not os.path.isfile(filename):
+            continue
+
+        try:
+            with open(filename, "rb") as handle:
+                for raw_line in handle:
+                    line = decode_line(raw_line).strip()
+
+                    if not line or line.startswith("#"):
+                        continue
+
+                    try:
+                        network = ipaddress.ip_network(
+                            line, strict=False
+                        )
+
+                        if network.version == 4:
+                            ranges.append((
+                                int(network.network_address),
+                                int(network.broadcast_address)
+                            ))
+
+                    except ValueError:
+                        continue
+
+        except Exception as error:
+            print("WARNING: Could not read " + filename + ": " + str(error))
+
+    # Explicit exclusion
+    try:
+        network = ipaddress.ip_network(
+            EXCLUDE_NETWORK, strict=False
+        )
+
+        ranges.append((
+            int(network.network_address),
+            int(network.broadcast_address)
+        ))
+
+    except ValueError:
+        pass
+
+    # Merge overlapping and adjacent ranges
+    ranges.sort()
+
+    merged = []
+
+    for start, end in ranges:
+        if not merged or start > merged[-1][1] + 1:
+            merged.append([start, end])
+        else:
+            merged[-1][1] = max(merged[-1][1], end)
+
+    return merged
+
+
+def is_excluded(ip, ranges, starts):
+    number = int(ip)
+
+    index = bisect_right(starts, number) - 1
+
+    if index < 0:
+        return False
+
+    return number <= ranges[index][1]
+
+
+# ------------------------------------------------------------
+# Apache access log timestamp
+# Example:
+# 02/Dec/2026:20:30:15 +0100
+# ------------------------------------------------------------
+
+ACCESS_TIME_RE = re.compile(
+    r'\[(\d{2}/[A-Za-z]{3}/\d{4}:\d{2}:\d{2}:\d{2}) '
+    r'([+-])(\d{2})(\d{2})\]'
+)
+
+
+def access_log_is_recent(line):
+    match = ACCESS_TIME_RE.search(line)
+
+    if not match:
+        return False
+
+    try:
+        log_time = datetime.strptime(
+            match.group(1),
+            "%d/%b/%Y:%H:%M:%S"
+        )
+
+        offset = timedelta(
+            hours=int(match.group(3)),
+            minutes=int(match.group(4))
+        )
+
+        if match.group(2) == "-":
+            offset = -offset
+
+        # Convert Apache timestamp to UTC
+        log_time_utc = log_time - offset
+
+        return log_time_utc >= CUTOFF_UTC
+
+    except Exception:
+        return False
+
+
+# ------------------------------------------------------------
+# Apache error log timestamp
+# Example:
+# [Wed Dec 02 20:30:15.123456 2026]
+# ------------------------------------------------------------
+
+ERROR_TIME_RE = re.compile(
+    r'^\[[A-Za-z]{3} ([A-Za-z]{3})\s+(\d{1,2}) '
+    r'(\d{2}:\d{2}:\d{2})(?:\.\d+)? (\d{4})\]'
+)
+
+
+def error_log_is_recent(line):
+    match = ERROR_TIME_RE.search(line)
+
+    if not match:
+        return False
+
+    try:
+        log_time = datetime.strptime(
+            match.group(1) + " " +
+            match.group(2) + " " +
+            match.group(3) + " " +
+            match.group(4),
+            "%b %d %H:%M:%S %Y"
+        )
+
+        return log_time >= CUTOFF_LOCAL
+
+    except Exception:
+        return False
+
+
+# ------------------------------------------------------------
+# IP extraction
+# ------------------------------------------------------------
+
+IPV4_RE = re.compile(
+    r'^\s*(\d{1,3}(?:\.\d{1,3}){3})'
+)
+
+CLIENT_RE = re.compile(
+    r'\[client\s+(\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?\]'
+)
+
+
+def valid_ipv4(value):
+    try:
+        ip = ipaddress.ip_address(value)
+        return ip if ip.version == 4 else None
+    except ValueError:
+        return None
+
+
+# ------------------------------------------------------------
+# Read access log
+# ------------------------------------------------------------
+
+def scan_access_log(records, excluded_ranges, starts):
+    stream, process = open_log(LOGFILE)
+
+    if not stream:
+        return
+
+    count = 0
+
+    try:
+        for raw_line in stream:
+            line = decode_line(raw_line)
+
+            if not access_log_is_recent(line):
+                continue
+
+            match = IPV4_RE.search(line)
+
+            if not match:
+                continue
+
+            ip = valid_ipv4(match.group(1))
+
+            if not ip:
+                continue
+
+            if is_excluded(ip, excluded_ranges, starts):
+                continue
+
+            network = ipaddress.ip_network(
+                str(ip) + "/" + str(NETMASK),
+                strict=False
+            )
+
+            key = str(network)
+
+            if key not in records:
+                records[key] = {
+                    "access": set(),
+                    "modsecurity": set()
+                }
+
+            records[key]["access"].add(str(ip))
+            count += 1
+
+    finally:
+        close_log(stream, process)
+
+    print("Access log: " + str(count) + " recent IP entries")
+
+
+# ------------------------------------------------------------
+# Read ModSecurity error log
+# ------------------------------------------------------------
+
+def scan_error_log(records, excluded_ranges, starts):
+    stream, process = open_log(ERRORLOG)
+
+    if not stream:
+        return
+
+    count = 0
+
+    try:
+        for raw_line in stream:
+            line = decode_line(raw_line)
+
+            if not error_log_is_recent(line):
+                continue
+
+            lower = line.lower()
+
+            if "modsecurity" not in lower:
+                continue
+
+            if (
+                "access denied" not in lower and
+                '[id "' not in lower
+            ):
+                continue
+
+            match = CLIENT_RE.search(line)
+
+            if not match:
+                continue
+
+            ip = valid_ipv4(match.group(1))
+
+            if not ip:
+                continue
+
+            if is_excluded(ip, excluded_ranges, starts):
+                continue
+
+            network = ipaddress.ip_network(
+                str(ip) + "/" + str(NETMASK),
+                strict=False
+            )
+
+            key = str(network)
+
+            if key not in records:
+                records[key] = {
+                    "access": set(),
+                    "modsecurity": set()
+                }
+
+            records[key]["modsecurity"].add(str(ip))
+            count += 1
+
+    finally:
+        close_log(stream, process)
+
+    print("ModSecurity: " + str(count) + " recent IP entries")
+
+
+# ------------------------------------------------------------
+# ASN lookup using Team Cymru DNS TXT records
+#
+# Query 1:
+# <reversed-ip>.origin.asn.cymru.com
+#
+# Returns:
+# ASN | prefix | country | registry | allocated
+#
+# Query 2:
+# AS<ASN>.asn.cymru.com
+#
+# Returns:
+# ASN | country | registry | allocated | AS name
+# ------------------------------------------------------------
+
+DNS_LOOKUP_ERRORS = []
+
+
+def dig_txt_lookup(name):
+    """Use the system DNS resolver via dig, if available."""
+    try:
+        process = subprocess.Popen(
+            ["dig", "+time=3", "+tries=1", "+short", "TXT", name],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE
+        )
+        stdout, stderr = process.communicate()
+
+        output = decode_line(stdout).strip()
+        error_output = decode_line(stderr).strip()
+
+        if process.returncode == 0 and output:
+            # TXT answers may be returned as one or more quoted chunks.
+            chunks = re.findall(r'"((?:[^"\\]|\\.)*)"', output)
+            if chunks:
+                return "".join(chunks)
+            return output.strip('"')
+
+        if error_output:
+            DNS_LOOKUP_ERRORS.append("dig: " + error_output)
+        elif not output:
+            DNS_LOOKUP_ERRORS.append("dig: no TXT answer for " + name)
+
+    except OSError as error:
+        DNS_LOOKUP_ERRORS.append("dig unavailable: " + str(error))
+    except Exception as error:
+        DNS_LOOKUP_ERRORS.append("dig error: " + str(error))
+
+    return None
+
+
+def dns_txt_lookup(name):
+    """Resolve TXT records using dig first, then two DoH providers."""
+    value = dig_txt_lookup(name)
+    if value:
+        return value
+
+    endpoints = [
+        "https://cloudflare-dns.com/dns-query",
+        "https://dns.google/resolve"
+    ]
+
+    for endpoint in endpoints:
+        try:
+            query = urllib.parse.urlencode({"name": name, "type": "TXT"})
+            url = endpoint + "?" + query
+
+            request = urllib.request.Request(
+                url,
+                headers={
+                    "Accept": "application/dns-json",
+                    "User-Agent": "Apache-IP-Scanner/1.3"
+                }
+            )
+
+            response = urllib.request.urlopen(request, timeout=10)
+            raw_data = response.read()
+            response.close()
+
+            data = json.loads(raw_data.decode("utf-8"))
+            status = data.get("Status")
+
+            if status != 0:
+                DNS_LOOKUP_ERRORS.append(
+                    endpoint + ": DNS status " + str(status)
+                )
+                continue
+
+            for answer in data.get("Answer", []):
+                if int(answer.get("type", 0)) != 16:
+                    continue
+
+                answer_data = answer.get("data", "").strip()
+                chunks = re.findall(r'"((?:[^"\\]|\\.)*)"', answer_data)
+                if chunks:
+                    return "".join(chunks)
+
+                answer_data = answer_data.strip('"')
+                if answer_data:
+                    return answer_data
+
+            DNS_LOOKUP_ERRORS.append(endpoint + ": no TXT answer for " + name)
+
+        except Exception as error:
+            DNS_LOOKUP_ERRORS.append(endpoint + ": " + str(error))
+
+    return None
+
+
+def lookup_geoip_omc(ip):
+    """Try the OMC GeoIP service first. Supports JSON, plain text and HTML."""
+    url = "https://geoip.omc.net/?" + urllib.parse.quote(ip)
+
+    try:
+        request = urllib.request.Request(
+            url,
+            headers={"User-Agent": "Apache-IP-Scanner/1.3", "Accept": "application/json,text/plain,text/html,*/*"}
+        )
+        response = urllib.request.urlopen(request, timeout=12)
+        raw = response.read()
+        content_type = response.headers.get("Content-Type", "")
+        response.close()
+
+        body = raw.decode("utf-8", "replace").strip()
+        if not body:
+            DNS_LOOKUP_ERRORS.append("geoip.omc.net: empty response")
+            return None
+
+        asn = None
+        prefix = None
+        country = None
+        company = None
+
+        # First try JSON and common GeoIP field names.
+        try:
+            data = json.loads(body)
+            flat = {}
+
+            def flatten_json(value):
+                if isinstance(value, dict):
+                    for key, child in value.items():
+                        flat[str(key).lower().replace("-", "_")] = child
+                        flatten_json(child)
+                elif isinstance(value, list):
+                    for child in value:
+                        flatten_json(child)
+
+            flatten_json(data)
+
+            for key in ["asn", "as_number", "autonomous_system_number", "origin_as"]:
+                value = flat.get(key)
+                if value is not None:
+                    match = re.search(r"(?:AS)?\s*(\d+)", str(value), re.I)
+                    if match:
+                        asn = match.group(1)
+                        break
+
+            for key in ["prefix", "network", "route", "cidr"]:
+                value = flat.get(key)
+                if value:
+                    match = re.search(r"(?:\d{1,3}\.){3}\d{1,3}/\d{1,2}", str(value))
+                    if match:
+                        prefix = match.group(0)
+                        break
+
+            for key in ["country", "country_code", "countrycode"]:
+                value = flat.get(key)
+                if value:
+                    country = str(value).strip().upper()[:2]
+                    break
+
+            for key in ["company", "organization", "organisation", "org", "isp", "as_name", "asn_name", "provider"]:
+                value = flat.get(key)
+                if value and not isinstance(value, (dict, list)):
+                    company = str(value).strip()
+                    break
+        except Exception:
+            pass
+
+        # Also parse text/HTML responses and fill fields not found in JSON.
+        plain = re.sub(r"<[^>]+>", " ", body)
+        plain = plain.replace("&nbsp;", " ").replace("&amp;", "&")
+        plain = re.sub(r"\s+", " ", plain).strip()
+
+        if not asn:
+            match = re.search(
+                r"(?:ASN|AS number|Autonomous System(?: Number)?)\s*[:=#]?\s*(?:AS\s*)?(\d{1,10})",
+                plain, re.I
+            )
+            if match:
+                asn = match.group(1)
+            else:
+                match = re.search(r"\bAS\s*(\d{1,10})\b", plain, re.I)
+                if match:
+                    asn = match.group(1)
+
+        # OMC text response format, for example:
+        # ASN: 15388
+        # Description: OMC-AS
+        # Country: DE
+        # Start IP: 212.77.224.0
+        # End IP: 212.77.255.255
+        # All Ip Ranges: http://.../15388
+        # 178.254.63.0/24 185.62.64.0/22 212.77.224.0/19
+
+        if not country:
+            match = re.search(r"\bCountry\s*:\s*([A-Z]{2})\b", plain, re.I)
+            if match:
+                country = match.group(1).upper()
+
+        if not company:
+            match = re.search(r"\bDescription\s*:\s*([^\r\n]+)", body, re.I)
+            if match:
+                company = re.sub(r"<[^>]+>", "", match.group(1)).strip()
+                company = re.sub(r"\s+", " ", company)
+
+        if not company:
+            match = re.search(
+                r"(?:Organization|Organisation|Company|ISP|Provider|AS Name)\s*[:=]\s*([^|;,]+)",
+                plain, re.I
+            )
+            if match:
+                company = match.group(1).strip()
+
+        # Prefer the network from the returned range list that actually
+        # contains the queried IP. Do not blindly take the first CIDR.
+        if not prefix:
+            listed_networks = re.findall(
+                r"\b((?:\d{1,3}\.){3}\d{1,3}/\d{1,2})\b", plain
+            )
+            try:
+                queried_ip = ipaddress.IPv4Address(ip)
+                for candidate in listed_networks:
+                    try:
+                        candidate_net = ipaddress.IPv4Network(candidate, strict=False)
+                        if queried_ip in candidate_net:
+                            prefix = str(candidate_net)
+                            break
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+
+        # If no matching CIDR was listed, derive the network from Start IP
+        # and End IP when that range is exactly one CIDR block.
+        if not prefix:
+            start_match = re.search(r"\bStart IP\s*:\s*((?:\d{1,3}\.){3}\d{1,3})", plain, re.I)
+            end_match = re.search(r"\bEnd IP\s*:\s*((?:\d{1,3}\.){3}\d{1,3})", plain, re.I)
+            if start_match and end_match:
+                try:
+                    blocks = list(ipaddress.summarize_address_range(
+                        ipaddress.IPv4Address(start_match.group(1)),
+                        ipaddress.IPv4Address(end_match.group(1))
+                    ))
+                    if len(blocks) == 1:
+                        prefix = str(blocks[0])
+                except Exception:
+                    pass
+
+        if not asn:
+            preview = plain[:240] if plain else body[:240]
+            DNS_LOOKUP_ERRORS.append(
+                "geoip.omc.net: could not parse ASN from response " + repr(preview)
+            )
+            return None
+
+        print("ASN lookup: geoip.omc.net returned AS" + str(asn) + " for " + ip)
+        return {
+            "asn": str(asn),
+            "prefix": prefix,
+            "country": country,
+            "company": company
+        }
+
+    except Exception as error:
+        DNS_LOOKUP_ERRORS.append("geoip.omc.net: " + str(error))
+        return None
+
+
+def lookup_asn(ip):
+    # Preferred lookup: OMC's own GeoIP service.
+    DNS_LOOKUP_ERRORS[:] = []
+    omc_result = lookup_geoip_omc(ip)
+
+    if omc_result:
+        # If OMC returns the ASN but not its name, try the Team Cymru ASN-name
+        # record only. The primary ASN result remains the OMC result.
+        if not omc_result.get("company") and omc_result.get("asn", "").isdigit():
+            as_data = dns_txt_lookup(
+                "AS" + omc_result["asn"] + ".asn.cymru.com"
+            )
+            if as_data:
+                as_fields = [field.strip() for field in as_data.split("|")]
+                if len(as_fields) >= 5:
+                    omc_result["company"] = as_fields[4]
+        return omc_result
+
+    # Fallback: Team Cymru origin lookup.
+    reversed_ip = ".".join(reversed(ip.split(".")))
+    origin_name = reversed_ip + ".origin.asn.cymru.com"
+    origin_data = dns_txt_lookup(origin_name)
+
+    if not origin_data:
+        if DNS_LOOKUP_ERRORS:
+            print(
+                "WARNING: ASN lookup failed for " + ip + ": " +
+                " ; ".join(DNS_LOOKUP_ERRORS[-6:]),
+                file=sys.stderr
+            )
+        else:
+            print("WARNING: ASN lookup returned no result for " + ip, file=sys.stderr)
+        return {
+            "asn": None,
+            "prefix": None,
+            "country": None,
+            "company": None
+        }
+
+    fields = [field.strip() for field in origin_data.split("|")]
+    if len(fields) < 3:
+        print("WARNING: Invalid Team Cymru response for " + ip + ": " + origin_data, file=sys.stderr)
+        return {"asn": None, "prefix": None, "country": None, "company": None}
+
+    asn = fields[0]
+    prefix = fields[1]
+    country = fields[2]
+    company = None
+
+    if asn.isdigit():
+        as_data = dns_txt_lookup("AS" + asn + ".asn.cymru.com")
+        if as_data:
+            as_fields = [field.strip() for field in as_data.split("|")]
+            if len(as_fields) >= 5:
+                company = as_fields[4]
+
+    return {
+        "asn": asn,
+        "prefix": prefix,
+        "country": country,
+        "company": company
+    }
+
+
+# ------------------------------------------------------------
+# ASN cache
+# ------------------------------------------------------------
+
+asn_cache = load_json(ASN_CACHE)
+
+
+def get_asn(ip):
+    now = time.time()
+
+    cached = asn_cache.get(ip)
+
+    if cached:
+        age = now - cached.get("timestamp", 0)
+
+        ttl = CACHE_TTL
+
+        if not cached.get("asn"):
+            ttl = FAILED_CACHE_TTL
+
+        if age < ttl:
+            if not cached.get("asn"):
+                print(
+                    "WARNING: Using cached failed ASN lookup for " + ip +
+                    " (cache age " + str(int(age)) + " seconds)",
+                    file=sys.stderr
+                )
+            return cached
+
+    result = lookup_asn(ip)
+
+    result["timestamp"] = now
+
+    asn_cache[ip] = result
+
+    save_json(ASN_CACHE, asn_cache)
+
+    return result
+
+
+def classify_provider(company):
+    """
+    Heuristic classification based on the ASN name returned by Team Cymru.
+    This describes the network operator, not necessarily the end user.
+    """
+    name = (company or "").lower()
+
+    hosting_terms = [
+        "amazon", "aws", "google cloud", "google llc", "microsoft",
+        "azure", "digitalocean", "hetzner", "ovh", "leaseweb",
+        "linode", "vultr", "contabo", "choopa", "m247",
+        "datacamp", "oracle cloud", "ibm cloud", "equinix",
+        "scaleway", "ionos", "hostkey", "hosting", "datacenter",
+        "data center", "colocation", "colo", "server"
+    ]
+
+    cdn_terms = [
+        "cloudflare", "akamai", "fastly", "imperva",
+        "edgecast", "limelight"
+    ]
+
+    isp_terms = [
+        "deutsche telekom", "telekom", "vodafone", "telefonica",
+        "t-mobile", "orange", "comcast", "charter", "cox communications",
+        "verizon", "at&t", "kpn", "swisscom", "salt", "a1",
+        "virgin media", "broadband", "cable", "mobile",
+        "fiber", "fibre", "internet service provider"
+    ]
+
+    if any(term in name for term in hosting_terms):
+        return "LIKELY DATACENTER/HOSTING"
+
+    if any(term in name for term in cdn_terms):
+        return "LIKELY CDN/EDGE"
+
+    if any(term in name for term in isp_terms):
+        return "LIKELY ACCESS ISP"
+
+    return "UNKNOWN"
+
+
+# ------------------------------------------------------------
+# Existing rules in the configured iptables chain
+# ------------------------------------------------------------
+
+def get_existing_rules():
+    existing = []
+
+    try:
+        process = subprocess.Popen(
+            ["iptables", "-S", IPTABLES_CHAIN],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE
+        )
+
+        stdout, stderr = process.communicate()
+
+        if process.returncode != 0:
+            print("WARNING: Could not read iptables chain: " + IPTABLES_CHAIN)
+            return existing
+
+        output = decode_line(stdout)
+
+        for line in output.splitlines():
+            parts = line.split()
+
+            if "-s" not in parts:
+                continue
+
+            # Only DROP rules count as an existing block.
+            target = None
+            if "-j" in parts:
+                jump_index = parts.index("-j")
+                if jump_index + 1 < len(parts):
+                    target = parts[jump_index + 1]
+            elif "--jump" in parts:
+                jump_index = parts.index("--jump")
+                if jump_index + 1 < len(parts):
+                    target = parts[jump_index + 1]
+
+            if target != "DROP":
+                continue
+
+            try:
+                index = parts.index("-s")
+                network = ipaddress.ip_network(
+                    parts[index + 1],
+                    strict=False
+                )
+
+                if network.version == 4:
+                    existing.append(network)
+
+            except Exception:
+                continue
+
+    except Exception as error:
+        print("WARNING: iptables check failed: " + str(error))
+
+    return existing
+
+
+def already_covered(candidate, existing):
+    candidate_start = int(candidate.network_address)
+    candidate_end = int(candidate.broadcast_address)
+
+    for network in existing:
+        start = int(network.network_address)
+        end = int(network.broadcast_address)
+
+        if start <= candidate_start and end >= candidate_end:
+            return True
+
+    return False
+
+
+# ------------------------------------------------------------
+# Output
+# ------------------------------------------------------------
+
+def shell_quote(value):
+    return "'" + str(value).replace("'", "'\\''") + "'"
+
+
+def main():
+    print("")
+    print("Apache / ModSecurity IP scanner")
+    print("--------------------------------")
+    print("Time window: last 60 minutes")
+    print("Network aggregation: /" + str(NETMASK))
+    print("Threshold: more than " + str(THRESHOLD) + " unique IPs")
+    print("")
+
+    download_dach_ranges()
+
+    excluded_ranges = load_network_ranges()
+    starts = [item[0] for item in excluded_ranges]
+
+    print("Loaded excluded network ranges: " + str(len(excluded_ranges)))
+
+    records = {}
+
+    scan_access_log(records, excluded_ranges, starts)
+    scan_error_log(records, excluded_ranges, starts)
+
+    existing = get_existing_rules()
+
+    print("")
+    print("Suggested iptables rules for chain: " + IPTABLES_CHAIN)
+    print("========================")
+    print("")
+
+    candidates = []
+
+    for key, data in records.items():
+        all_ips = data["access"] | data["modsecurity"]
+
+        if not all_ips:
+            continue
+
+        network = ipaddress.ip_network(key)
+
+        if already_covered(network, existing):
+            print("SKIPPED (already covered): " + key)
+            continue
+
+        reasons = []
+
+        if data["access"]:
+            reasons.append("AccessLog")
+
+        if data["modsecurity"]:
+            reasons.append("ModSecurity")
+
+        candidates.append((
+            network,
+            data,
+            all_ips,
+            "+".join(reasons)
+        ))
+
+    candidates.sort(
+        key=lambda item: len(item[2]),
+        reverse=True
+    )
+
+    if not candidates:
+        print("No new networks found.")
+        return
+
+    # Resolve ASN metadata first, then sort all output by ASN number and
+    # network address. This keeps every rule belonging to the same ASN together.
+    prepared = []
+
+    for network, data, all_ips, reason in candidates:
+        sample_ip = sorted(
+            all_ips,
+            key=lambda value: int(ipaddress.IPv4Address(value))
+        )[0]
+
+        asn_info = get_asn(sample_ip)
+        asn = asn_info.get("asn") or "UNKNOWN"
+        company = asn_info.get("company") or "UNKNOWN"
+        country = asn_info.get("country") or "UNKNOWN"
+        asn_prefix = asn_info.get("prefix") or "UNKNOWN"
+        provider_type = classify_provider(company)
+
+        if asn == "UNKNOWN":
+            print(
+                "WARNING: ASN lookup failed for " + sample_ip,
+                file=sys.stderr
+            )
+
+        prepared.append((
+            asn, company, country, asn_prefix, provider_type,
+            network, data, all_ips, reason
+        ))
+
+    def asn_sort_key(item):
+        asn = item[0]
+        if str(asn).isdigit():
+            return (0, int(asn), int(item[5].network_address))
+        return (1, str(asn), int(item[5].network_address))
+
+    prepared.sort(key=asn_sort_key)
+
+    # Decide all /24 blocks before printing any host rules. This guarantees
+    # that no /32 rule is emitted for an address covered by a selected /24.
+    selected_network_blocks = []
+    for item in prepared:
+        item_asn, item_company, item_country, item_prefix, item_type, item_network, item_data, item_ips, item_reason = item
+        if (
+            len(item_ips) > THRESHOLD and
+            item_type == "LIKELY DATACENTER/HOSTING"
+        ):
+            selected_network_blocks.append(item_network)
+
+    previous_asn = None
+
+    for (asn, company, country, asn_prefix, provider_type,
+         network, data, all_ips, reason) in prepared:
+
+        if asn != previous_asn:
+            if previous_asn is not None:
+                print("")
+            print("# ============================================================")
+            print("# ASN GROUP: AS" + str(asn) + " | " + str(company) +
+                  " | " + str(country) + " | " + provider_type)
+            print("# ============================================================")
+            previous_asn = asn
+        else:
+            print("")
+
+        print(
+            "# Network: " + str(network) +
+            " | Observed unique IPs: " + str(len(all_ips))
+        )
+        print(
+            "# ASN: " + str(asn) +
+            " | Company: " + str(company) +
+            " | Country: " + str(country) +
+            " | ASN prefix: " + str(asn_prefix) +
+            " | Assessment: " + provider_type +
+            " | Reason: " + reason
+        )
+
+        # More than THRESHOLD IPs in a likely hosting/datacenter ASN:
+        # aggregate to /NETMASK. Otherwise block only observed /32 hosts.
+        use_network_block = (
+            len(all_ips) > THRESHOLD and
+            provider_type == "LIKELY DATACENTER/HOSTING"
+        )
+
+        if use_network_block:
+            network_comment = (
+                "ASN: " + str(asn) +
+                " | Company: " + str(company) +
+                " | Type: " + provider_type +
+                " | Reason: " + reason
+            )
+            network_rule = (
+                "iptables -A " + IPTABLES_CHAIN + " -s " + str(network) +
+                " -m comment --comment " + shell_quote(network_comment) +
+                " -j DROP"
+            )
+            print("# Decision: aggregate /" + str(NETMASK) +
+                  " block (hosting/datacenter and threshold exceeded)")
+            print(network_rule)
+            existing.append(network)
+        else:
+            if len(all_ips) > THRESHOLD:
+                print("# Decision: individual /32 blocks; broad block avoided "
+                      "(provider is not confidently classified as hosting)")
+            else:
+                print("# Decision: individual /32 blocks (threshold not exceeded)")
+
+            for ip_text in sorted(
+                all_ips,
+                key=lambda value: int(ipaddress.IPv4Address(value))
+            ):
+                host = ipaddress.ip_network(ip_text + "/32")
+
+                # Never emit a /32 if its address belongs to any /24 that
+                # has been selected for aggregate blocking in this run.
+                covered_by_selected_network = False
+                host_number = int(host.network_address)
+                for selected_network in selected_network_blocks:
+                    if (
+                        int(selected_network.network_address) <= host_number <=
+                        int(selected_network.broadcast_address)
+                    ):
+                        covered_by_selected_network = True
+                        break
+
+                if covered_by_selected_network:
+                    print("# SKIPPED (/24 block selected): " + str(host))
+                    continue
+
+                if already_covered(host, existing):
+                    print("# SKIPPED (already covered): " + str(host))
+                    continue
+
+                host_comment = (
+                    "ASN: " + str(asn) +
+                    " | Company: " + str(company) +
+                    " | Type: " + provider_type +
+                    " | Observed IP: " + ip_text +
+                    " | Reason: " + reason
+                )
+                host_rule = (
+                    "iptables -A " + IPTABLES_CHAIN + " -s " + str(host) +
+                    " -m comment --comment " + shell_quote(host_comment) +
+                    " -j DROP"
+                )
+                print(host_rule)
+                existing.append(host)
+
+    print("Scan completed.")
+    print("Rules above are suggestions only; nothing was changed.")
+
+
+if __name__ == "__main__":
+    main()
+
+PYTHON
