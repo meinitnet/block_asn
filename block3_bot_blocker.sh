@@ -13,6 +13,7 @@
 #   LOGFILE            Apache access log (default: /var/log/apache2/access.log)
 #   ERRORLOG           Apache error log (default: /var/log/apache2/error_log)
 #   LOG_LINES          Lines to analyze (default: 1000)
+#   ASN_CACHE_BACKEND  ASN cache backend: sqlite or mysql (default: sqlite)
 #   ASN_CACHE          SQLite cache path (default: /var/cache/apache-ip-scanner/asn_cache.db)
 #   SUBNET_IP_THRESHOLD  Distinct suspicious IPs in a /24 required (default: 3)
 #   IP_404_THRESHOLD   404s from one IP required for it to be suspicious (default: 10)
@@ -26,6 +27,12 @@
 #   RULE_TTL           Rule time-to-live in seconds (default: 604800 = 7 days)
 #   CLEANUP_RULES      0=no cleanup, 1=remove expired rules (default: 1)
 #   BLOCKER_LOG        Output log file (default: /var/log/block3_bot_blocker.log)
+#   MYSQL_ENABLED      Compatibility alias: 1 selects mysql when ASN_CACHE_BACKEND is unset
+#   MYSQL_HOST         MySQL host (default: 127.0.0.1)
+#   MYSQL_PORT         MySQL port (default: 3306)
+#   MYSQL_USER         MySQL user (required for mysql backend)
+#   MYSQL_PASSWORD     MySQL password (default: empty)
+#   MYSQL_DATABASE     MySQL database (required for mysql backend)
 #
 # Block reason / iptables comment schema:
 #   Bot:<reason>[+<reason>]|IPs:<distinct-ip-count>|AS<asn>|C:<country>|<description>
@@ -41,6 +48,10 @@ export APPLY_RULES="${APPLY_RULES:-0}"
 export LOGFILE="${LOGFILE:-/var/log/apache2/access.log}"
 export ERRORLOG="${ERRORLOG:-/var/log/apache2/error_log}"
 export LOG_LINES="${LOG_LINES:-1000}"
+if [ -z "${ASN_CACHE_BACKEND+x}" ] && [ "${MYSQL_ENABLED:-0}" = "1" ]; then
+    ASN_CACHE_BACKEND=mysql
+fi
+export ASN_CACHE_BACKEND="${ASN_CACHE_BACKEND:-sqlite}"
 export ASN_CACHE="${ASN_CACHE:-/var/cache/apache-ip-scanner/asn_cache.db}"
 export SUBNET_IP_THRESHOLD="${SUBNET_IP_THRESHOLD:-3}"
 export IP_404_THRESHOLD="${IP_404_THRESHOLD:-10}"
@@ -52,12 +63,32 @@ export DACH_CACHE_TTL="${DACH_CACHE_TTL:-2592000}"
 export RULE_TTL="${RULE_TTL:-604800}"
 export CLEANUP_RULES="${CLEANUP_RULES:-1}"
 export BLOCKER_LOG="${BLOCKER_LOG:-/var/log/block3_bot_blocker.log}"
+export MYSQL_ENABLED="${MYSQL_ENABLED:-0}"
+export MYSQL_HOST="${MYSQL_HOST:-127.0.0.1}"
+export MYSQL_PORT="${MYSQL_PORT:-3306}"
+export MYSQL_USER="${MYSQL_USER:-}"
+export MYSQL_PASSWORD="${MYSQL_PASSWORD:-}"
+export MYSQL_DATABASE="${MYSQL_DATABASE:-}"
 export DRY_RUN=$([ "$APPLY_RULES" = "1" ] && echo "0" || echo "1")
 
 # Validate numeric thresholds
 if ! [[ "$SUBNET_IP_THRESHOLD" =~ ^[1-9][0-9]*$ ]] || ! [[ "$IP_404_THRESHOLD" =~ ^[1-9][0-9]*$ ]]; then
     echo "# ERROR: thresholds must be positive integers" >&2
     exit 1
+fi
+if [ "$ASN_CACHE_BACKEND" != "sqlite" ] && [ "$ASN_CACHE_BACKEND" != "mysql" ]; then
+    echo "# ERROR: ASN_CACHE_BACKEND must be sqlite or mysql" >&2
+    exit 1
+fi
+if [ "$ASN_CACHE_BACKEND" = "mysql" ]; then
+    if ! [[ "$MYSQL_PORT" =~ ^[0-9]+$ ]] || [ "$MYSQL_PORT" -lt 1 ] || [ "$MYSQL_PORT" -gt 65535 ]; then
+        echo "# ERROR: MYSQL_PORT must be an integer between 1 and 65535" >&2
+        exit 1
+    fi
+    if [ -z "$MYSQL_USER" ] || [ -z "$MYSQL_DATABASE" ]; then
+        echo "# ERROR: MYSQL_USER and MYSQL_DATABASE are required for ASN_CACHE_BACKEND=mysql" >&2
+        exit 1
+    fi
 fi
 
 # Validate chain name
@@ -72,8 +103,10 @@ if [ "$APPLY_RULES" = "1" ] && [ "$EUID" -ne 0 ]; then
     exit 1
 fi
 
-# Create cache dir for both dry-run and live mode
-mkdir -p "$(dirname "$ASN_CACHE")" 2>/dev/null || true
+# Create local cache directory only for the SQLite backend
+if [ "$ASN_CACHE_BACKEND" = "sqlite" ]; then
+    mkdir -p "$(dirname "$ASN_CACHE")" 2>/dev/null || true
+fi
 
 # Setup logging
 LOG_DIR="$(dirname "$BLOCKER_LOG")"
@@ -103,7 +136,7 @@ fi
 # Embedded Python script
 python3 << 'PYTHON_SCRIPT'
 from __future__ import print_function
-import os, re, sys, json, time, sqlite3, subprocess
+import os, re, sys, json, time, subprocess
 import ipaddress
 from datetime import datetime, timedelta
 from collections import defaultdict
@@ -137,6 +170,15 @@ DACH_CACHE_TTL = int(os.environ.get("DACH_CACHE_TTL", "2592000"))
 RULE_TTL = int(os.environ.get("RULE_TTL", "604800"))
 CLEANUP_RULES = os.environ.get("CLEANUP_RULES", "1") == "1"
 BLOCKER_LOG = os.environ.get("BLOCKER_LOG", "/var/log/block3_bot_blocker.log")
+MYSQL_ENABLED = os.environ.get("MYSQL_ENABLED", "0") == "1"
+ASN_CACHE_BACKEND = os.environ.get("ASN_CACHE_BACKEND", "mysql" if MYSQL_ENABLED else "sqlite")
+MYSQL_HOST = os.environ.get("MYSQL_HOST", "127.0.0.1")
+MYSQL_PORT = int(os.environ.get("MYSQL_PORT", "3306"))
+MYSQL_USER = os.environ.get("MYSQL_USER", "")
+MYSQL_PASSWORD = os.environ.get("MYSQL_PASSWORD", "")
+MYSQL_DATABASE = os.environ.get("MYSQL_DATABASE", "")
+if ASN_CACHE_BACKEND == "sqlite":
+    import sqlite3
 
 def log_event(msg, level="INFO"):
     """Log event to both stdout and /var/log/block3_bot_blocker.log"""
@@ -351,7 +393,223 @@ class ASNCache:
                     ip, error
                 ), file=sys.stderr)
 
-asn_cache = ASNCache(ASN_CACHE)
+class MySQLBackend:
+    """Shared connection support for MySQL-backed cache state."""
+    def __init__(self):
+        try:
+            import pymysql
+            self.pymysql = pymysql
+        except ImportError:
+            print('# ERROR: ASN_CACHE_BACKEND=mysql requires PyMySQL', file=sys.stderr)
+            sys.exit(1)
+
+    def connect(self):
+        return self.pymysql.connect(
+            host=MYSQL_HOST,
+            port=MYSQL_PORT,
+            user=MYSQL_USER,
+            password=MYSQL_PASSWORD,
+            database=MYSQL_DATABASE,
+            charset='utf8',
+            connect_timeout=5,
+            autocommit=False
+        )
+
+mysql_backend = MySQLBackend() if ASN_CACHE_BACKEND == "mysql" else None
+
+class MySQLASNCache:
+    """Optional MySQL-backed ASN cache with the same interface as ASNCache."""
+    def __init__(self):
+        self.cache = {}
+        try:
+            self._init_db()
+            self._load()
+        except Exception as error:
+            print('# ERROR: Could not initialize MySQL ASN cache: {0}'.format(error), file=sys.stderr)
+            sys.exit(1)
+
+    def _connect(self):
+        return mysql_backend.connect()
+
+    def _init_db(self):
+        conn = self._connect()
+        try:
+            cursor = conn.cursor()
+            cursor.execute('''CREATE TABLE IF NOT EXISTS asn_cache (
+                ip VARCHAR(45) NOT NULL PRIMARY KEY,
+                asn VARCHAR(64),
+                company VARCHAR(255),
+                country VARCHAR(16),
+                cached_at DOUBLE NOT NULL,
+                expires_at DOUBLE NOT NULL,
+                INDEX idx_asn_cache_exp (expires_at)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4''')
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _load(self):
+        conn = self._connect()
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                'SELECT ip, asn, company, country, cached_at '
+                'FROM asn_cache WHERE expires_at > %s',
+                (time.time(),)
+            )
+            for ip, asn, company, country, ts in cursor.fetchall():
+                self.cache[ip] = {
+                    'asn': asn, 'company': company, 'country': country, 'ts': ts
+                }
+        finally:
+            conn.close()
+
+    def get(self, ip):
+        cached = self.cache.get(ip, {})
+        if not cached:
+            return {}
+        asn = str(cached.get('asn', 'UNKNOWN')).upper()
+        company = str(cached.get('company', 'UNKNOWN')).upper()
+        country = str(cached.get('country', 'UNKNOWN')).upper()
+        expired = time.time() - cached.get('ts', 0) >= 30 * 24 * 3600
+        if asn == 'UNKNOWN' or company == 'UNKNOWN' or country == 'UNKNOWN' or expired:
+            self._delete(ip)
+            return {}
+        return cached
+
+    def _delete(self, ip):
+        self.cache.pop(ip, None)
+        try:
+            conn = self._connect()
+            try:
+                cursor = conn.cursor()
+                cursor.execute('DELETE FROM asn_cache WHERE ip = %s', (ip,))
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception as error:
+            print('# WARNING: Could not delete invalid ASN cache row {0}: {1}'.format(
+                ip, error
+            ), file=sys.stderr)
+
+    def set(self, ip, asn, company, country):
+        incomplete = (
+            str(asn).upper() == 'UNKNOWN'
+            or str(company).upper() == 'UNKNOWN'
+            or str(country).upper() == 'UNKNOWN'
+        )
+        if incomplete:
+            self._delete(ip)
+            return
+        now = time.time()
+        self.cache[ip] = {
+            'asn': asn, 'company': company, 'country': country, 'ts': now
+        }
+        try:
+            conn = self._connect()
+            try:
+                cursor = conn.cursor()
+                cursor.execute(
+                    'INSERT INTO asn_cache '
+                    '(ip, asn, company, country, cached_at, expires_at) '
+                    'VALUES (%s, %s, %s, %s, %s, %s) '
+                    'ON DUPLICATE KEY UPDATE asn=VALUES(asn), '
+                    'company=VALUES(company), country=VALUES(country), '
+                    'cached_at=VALUES(cached_at), expires_at=VALUES(expires_at)',
+                    (ip, asn, company, country, now, now + 30 * 24 * 3600)
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception as error:
+            print('# WARNING: Could not cache ASN result in MySQL for {0}: {1}'.format(
+                ip, error
+            ), file=sys.stderr)
+
+class MySQLRuleTracker:
+    """MySQL-backed iptables rule expiration tracker."""
+    def __init__(self):
+        try:
+            self._init_db()
+        except Exception as error:
+            print('# ERROR: Could not initialize MySQL rule tracker: {0}'.format(error), file=sys.stderr)
+            sys.exit(1)
+
+    def _connect(self):
+        return mysql_backend.connect()
+
+    def _init_db(self):
+        conn = self._connect()
+        try:
+            cursor = conn.cursor()
+            cursor.execute('''CREATE TABLE IF NOT EXISTS blocked_rules (
+                subnet VARCHAR(18) NOT NULL PRIMARY KEY,
+                created_at DOUBLE NOT NULL,
+                expires_at DOUBLE NOT NULL,
+                asn VARCHAR(64),
+                rule_comment VARCHAR(255),
+                INDEX idx_blocked_rules_exp (expires_at)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4''')
+            conn.commit()
+        finally:
+            conn.close()
+
+    def add_rule(self, subnet, asn, comment, ttl):
+        try:
+            now = time.time()
+            conn = self._connect()
+            try:
+                cursor = conn.cursor()
+                cursor.execute(
+                    'INSERT INTO blocked_rules '
+                    '(subnet, created_at, expires_at, asn, rule_comment) '
+                    'VALUES (%s, %s, %s, %s, %s) '
+                    'ON DUPLICATE KEY UPDATE created_at=VALUES(created_at), '
+                    'expires_at=VALUES(expires_at), asn=VALUES(asn), '
+                    'rule_comment=VALUES(rule_comment)',
+                    (subnet, now, now + ttl, asn, comment)
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception as error:
+            print('# WARNING: Could not track rule in MySQL {0}: {1}'.format(
+                subnet, error
+            ), file=sys.stderr)
+
+    def get_expired_rules(self):
+        try:
+            conn = self._connect()
+            try:
+                cursor = conn.cursor()
+                cursor.execute(
+                    'SELECT subnet FROM blocked_rules WHERE expires_at < %s',
+                    (time.time(),)
+                )
+                return [row[0] for row in cursor.fetchall()]
+            finally:
+                conn.close()
+        except Exception as error:
+            print('# WARNING: Could not query expired MySQL rules: {0}'.format(
+                error
+            ), file=sys.stderr)
+            return []
+
+    def remove_rule(self, subnet):
+        try:
+            conn = self._connect()
+            try:
+                cursor = conn.cursor()
+                cursor.execute('DELETE FROM blocked_rules WHERE subnet = %s', (subnet,))
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception as error:
+            print('# WARNING: Could not remove MySQL rule tracking {0}: {1}'.format(
+                subnet, error
+            ), file=sys.stderr)
+
+asn_cache = MySQLASNCache() if ASN_CACHE_BACKEND == "mysql" else ASNCache(ASN_CACHE)
 
 # Country exclusions
 def download_country_ranges():
@@ -712,7 +970,10 @@ if not DRY_RUN and not create_chain(IPTABLES_CHAIN):
     log_event("ERROR: Cannot create chain", "ERROR")
     print('# ERROR: Cannot create chain', file=sys.stderr); sys.exit(1)
 
-rule_tracker = RuleTracker(ASN_CACHE.replace('.db', '_rules.db'))
+if ASN_CACHE_BACKEND == "mysql":
+    rule_tracker = MySQLRuleTracker()
+else:
+    rule_tracker = RuleTracker(ASN_CACHE.replace('.db', '_rules.db'))
 
 # Cleanup expired rules if enabled
 expired_removed = 0
@@ -741,6 +1002,7 @@ print('# Country CIDR exclusions: {0} ({1} loaded CIDRs; {2})'.format(
     ', '.join(country.upper() for country in WHITELIST_COUNTRIES) or 'none'
 ))
 print('# Legitimate bots protected: {0} patterns (Googlebot, Bingbot, etc)'.format(len(LEGIT_BOTS)))
+print('# ASN cache backend: {0}'.format(ASN_CACHE_BACKEND))
 print('# Rule TTL: {0} days ({1} seconds)'.format(int(RULE_TTL) // 86400, RULE_TTL))
 print()
 

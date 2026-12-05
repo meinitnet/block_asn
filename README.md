@@ -118,7 +118,7 @@ In live mode, the script:
 1. creates `IPTABLES_CHAIN` if needed;
 2. inserts `-j <IPTABLES_CHAIN>` at `INPUT` position 1 if it is not linked;
 3. appends drop rules to the custom chain;
-4. stores rule expiration metadata in SQLite;
+4. stores rule expiration metadata in the selected backend;
 5. removes expired rules when `CLEANUP_RULES=1`;
 6. saves the current rules to `/etc/iptables/rules.v4` after adding rules.
 
@@ -156,7 +156,8 @@ iptables compatibility. The same schema is documented at the top of
 
 ## Rule Expiration
 
-Rule metadata is stored beside the ASN database as:
+With the default SQLite backend, rule metadata is stored beside the ASN database
+as:
 
 ```text
 <ASN_CACHE with .db replaced by _rules.db>
@@ -168,9 +169,13 @@ For the default cache, this is:
 /var/cache/apache-ip-scanner/asn_cache_rules.db
 ```
 
-The `blocked_rules` table stores the subnet, creation and expiry timestamps,
-ASN, and generated comment. Cleanup queries expired entries, attempts to delete
-each matching firewall rule, and removes tracker entries only after successful
+With `ASN_CACHE_BACKEND=mysql`, both ASN data and rule metadata are stored in
+MySQL. No SQLite cache or rules file is created or opened. The MySQL tables are
+`asn_cache` and `blocked_rules`.
+
+The rule table stores the subnet, creation and expiry timestamps, ASN, and
+generated comment. Cleanup queries expired entries, attempts to delete each
+matching firewall rule, and removes tracker entries only after successful
 deletion.
 
 Examples:
@@ -232,7 +237,14 @@ process output for warnings.
 | `LOGFILE` | `/var/log/apache2/access.log` | Access log |
 | `ERRORLOG` | `/var/log/apache2/error_log` | Error log |
 | `LOG_LINES` | `1000` | Tail lines from each input; `0` reads all lines |
+| `ASN_CACHE_BACKEND` | `sqlite` | ASN cache backend: `sqlite` or `mysql` |
 | `ASN_CACHE` | `/var/cache/apache-ip-scanner/asn_cache.db` | ASN SQLite cache |
+| `MYSQL_ENABLED` | `0` | Compatibility alias that selects `mysql` if `ASN_CACHE_BACKEND` is unset |
+| `MYSQL_HOST` | `127.0.0.1` | MySQL host |
+| `MYSQL_PORT` | `3306` | MySQL port |
+| `MYSQL_USER` | empty | MySQL user; required when MySQL is enabled |
+| `MYSQL_PASSWORD` | empty | MySQL password |
+| `MYSQL_DATABASE` | empty | MySQL database; required when MySQL is enabled |
 | `SUBNET_IP_THRESHOLD` | `3` | Distinct suspicious IPs required per `/24` |
 | `IP_404_THRESHOLD` | `10` | 404 responses required to classify one IP |
 | `WHITELIST_RANGES` | `212.77.224.0/19` | Comma-separated never-block CIDRs |
@@ -245,6 +257,82 @@ process output for warnings.
 | `BLOCKER_LOG` | `/var/log/block3_bot_blocker.log` | Decision log |
 
 Positive integer values are required for the two detection thresholds.
+
+## Selectable SQLite or MySQL Storage
+
+Choose the complete state backend explicitly with
+`ASN_CACHE_BACKEND=sqlite` or `ASN_CACHE_BACKEND=mysql`. SQLite remains the
+default. The setting controls both ASN caching and rule-expiration tracking:
+`MYSQL_ENABLED=1` is retained as a compatibility alias when
+`ASN_CACHE_BACKEND` is unset.
+
+The optional backend requires PyMySQL:
+
+```bash
+python3 -m pip install PyMySQL
+```
+
+Configure it with separate connection variables:
+
+```bash
+ASN_CACHE_BACKEND=mysql \
+MYSQL_HOST=127.0.0.1 \
+MYSQL_PORT=3306 \
+MYSQL_USER=block3 \
+MYSQL_PASSWORD='secret' \
+MYSQL_DATABASE=block3 \
+./block3_bot_blocker.sh
+```
+
+The script can create both tables when the configured user has `CREATE` and
+normal table access. To prepare the database manually, run:
+
+```sql
+CREATE DATABASE block3
+  CHARACTER SET utf8mb4
+  COLLATE utf8mb4_unicode_ci;
+
+USE block3;
+
+CREATE TABLE asn_cache (
+  ip VARCHAR(45) NOT NULL,
+  asn VARCHAR(64),
+  company VARCHAR(255),
+  country VARCHAR(16),
+  cached_at DOUBLE NOT NULL,
+  expires_at DOUBLE NOT NULL,
+  PRIMARY KEY (ip),
+  INDEX idx_asn_cache_exp (expires_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE blocked_rules (
+  subnet VARCHAR(18) NOT NULL,
+  created_at DOUBLE NOT NULL,
+  expires_at DOUBLE NOT NULL,
+  asn VARCHAR(64),
+  rule_comment VARCHAR(255),
+  PRIMARY KEY (subnet),
+  INDEX idx_blocked_rules_exp (expires_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+```
+
+For a dedicated application user:
+
+```sql
+CREATE USER 'block3'@'localhost' IDENTIFIED BY 'replace-with-a-strong-password';
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE
+  ON block3.* TO 'block3'@'localhost';
+FLUSH PRIVILEGES;
+```
+
+The grant target must match the MySQL host from which the script connects
+instead of `localhost` when necessary. The script uses `INSERT ... ON DUPLICATE
+KEY UPDATE`, so `INSERT`, `UPDATE`, `SELECT`, `DELETE`, and `CREATE` are required
+for the automatic table-creation path.
+
+MySQL mode fails explicitly at startup when PyMySQL, required settings, the
+database, or table permissions are unavailable. It does not silently fall back
+to SQLite.
 
 `WHITELIST_COUNTRIES` is optional. Leaving it unset uses the default list.
 Setting it to an empty value disables country CIDR downloads and exclusions
