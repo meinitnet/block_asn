@@ -4,8 +4,8 @@
 # Python 3.4+ compatible, single file, production-ready
 #
 # Usage:
-#   ./block3_bot_blocker.sh                                    # Dry-run analysis
-#   IPTABLES_CHAIN=CUSTOM APPLY_RULES=1 sudo -A ./block3_bot_blocker.sh   # Apply rules
+#   ./block3.sh [IP_OR_NETWORK ...]                             # Dry-run analysis
+#   IPTABLES_CHAIN=CUSTOM APPLY_RULES=1 sudo -A ./block3.sh 203.0.113.0/24
 #
 # Environment Variables:
 #   IPTABLES_CHAIN     Chain name (default: BOTBLOCK)
@@ -22,6 +22,7 @@
 #                       Unset: defaults to DE,AT,CH,NL,BE,LU,FR,IT,ES,PL,DK,SE,NO,FI,GB,IE.
 #                       Empty: disables country-based CIDR exclusions.
 #   DACH_EXCLUDE       Enable downloaded country CIDR exclusions (default: 1)
+#   DACH_OVERRIDE_RANGES Comma-separated IPs/CIDRs that override country exclusions (default: empty)
 #   DACH_CACHE         Country zone cache directory (default: /var/cache/apache-ip-scanner/countries)
 #   DACH_CACHE_TTL     Country zone refresh interval in seconds (default: 2592000)
 #   RULE_TTL           Rule time-to-live in seconds (default: 604800 = 7 days)
@@ -59,6 +60,7 @@ export IP_404_THRESHOLD="${IP_404_THRESHOLD:-10}"
 export WHITELIST_RANGES="${WHITELIST_RANGES:-212.77.224.0/19}"
 export WHITELIST_COUNTRIES="${WHITELIST_COUNTRIES-DE,AT,CH,NL,BE,LU,FR,IT,ES,PL,DK,SE,NO,FI,GB,IE}"
 export DACH_EXCLUDE="${DACH_EXCLUDE:-1}"
+export DACH_OVERRIDE_RANGES="${DACH_OVERRIDE_RANGES:-}"
 export DACH_CACHE="${DACH_CACHE:-/var/cache/apache-ip-scanner/countries}"
 export DACH_CACHE_TTL="${DACH_CACHE_TTL:-2592000}"
 export RULE_TTL="${RULE_TTL:-604800}"
@@ -148,7 +150,7 @@ fi
 }
 
 # Embedded Python script
-python3 << 'PYTHON_SCRIPT'
+python3 - "$@" << 'PYTHON_SCRIPT'
 from __future__ import print_function
 import os, re, sys, json, time, shlex, subprocess
 import ipaddress
@@ -179,6 +181,27 @@ WHITELIST_COUNTRIES = [
     if re.match(r'^[A-Za-z]{2}$', item.strip())
 ]
 DACH_EXCLUDE = os.environ.get("DACH_EXCLUDE", "1") == "1"
+DACH_OVERRIDE_INPUTS = [
+    item.strip()
+    for item in os.environ.get("DACH_OVERRIDE_RANGES", "").split(',')
+    if item.strip()
+] + sys.argv[1:]
+DACH_OVERRIDE_RANGES = []
+for override_input in DACH_OVERRIDE_INPUTS:
+    try:
+        override_network = ipaddress.ip_network(override_input, strict=False)
+    except ValueError:
+        print("# ERROR: Invalid DACH override IP/network: {0}".format(
+            override_input
+        ), file=sys.stderr)
+        sys.exit(1)
+    if override_network.version != 4:
+        print("# ERROR: DACH override must be an IPv4 address or network: {0}".format(
+            override_input
+        ), file=sys.stderr)
+        sys.exit(1)
+    if override_network not in DACH_OVERRIDE_RANGES:
+        DACH_OVERRIDE_RANGES.append(override_network)
 DACH_CACHE = os.environ.get("DACH_CACHE", "/var/cache/apache-ip-scanner/countries")
 DACH_CACHE_TTL = int(os.environ.get("DACH_CACHE_TTL", "2592000"))
 RULE_TTL = int(os.environ.get("RULE_TTL", "604800"))
@@ -218,6 +241,14 @@ BOT_AGENTS = [r'curl', r'wget', r'nikto', r'sqlmap', r'nmap', r'masscan', r'pyth
 # Search and service crawlers that are allowed by default.
 LEGIT_BOTS = [
     r'Googlebot',           # Google search crawler
+    r'AdsBot-Google',       # Google Ads crawler
+    r'APIs-Google',         # Google APIs crawler
+    r'FeedFetcher-Google',  # Google feed fetcher
+    r'Mediapartners-Google', # Google AdSense crawler
+    r'Google-Read-Aloud',   # Google reading service
+    r'Google-InspectionTool', # Google Search Console crawler
+    r'Storebot-Google',     # Google merchant crawler
+    r'GoogleOther',         # Google research and non-product crawler
     r'bingbot',             # Bing search crawler
     r'Slurp',               # Yahoo search crawler
     r'DuckDuckGo',          # DuckDuckGo search crawler
@@ -736,29 +767,47 @@ def create_chain(name):
     
     return True
 
-def rule_exists(chain, ip):
-    """Return True when the chain already drops the given source."""
-    source = str(ipaddress.ip_network(ip if '/' in ip else ip + '/32', strict=False))
+def get_drop_sources(chain):
+    """Return canonical DROP sources, or None when inspection fails."""
     try:
         output = subprocess.check_output(
             ['iptables', '-S', chain], stderr=subprocess.PIPE
         ).decode('utf-8', 'replace')
+        sources = set()
         for line in output.splitlines():
-            tokens = shlex.split(line)
+            try:
+                tokens = shlex.split(line)
+            except ValueError:
+                continue
             if '-s' not in tokens or '-j' not in tokens:
                 continue
-            if tokens[tokens.index('-s') + 1] == source and tokens[tokens.index('-j') + 1] == 'DROP':
-                return True
-        return False
+            if tokens[tokens.index('-j') + 1] != 'DROP':
+                continue
+            try:
+                sources.add(str(ipaddress.ip_network(
+                    tokens[tokens.index('-s') + 1], strict=False
+                )))
+            except ValueError:
+                continue
+        return sources
     except (OSError, subprocess.CalledProcessError):
+        return None
+
+def rule_exists(chain, ip):
+    """Return True when the chain already drops the given source."""
+    sources = get_drop_sources(chain)
+    if sources is None:
         return False
+    source = str(ipaddress.ip_network(ip if '/' in ip else ip + '/32', strict=False))
+    return source in sources
 
 def add_rule(chain, ip, comment):
     try:
-        if rule_exists(chain, ip):
+        source = str(ipaddress.ip_network(ip if '/' in ip else ip + '/32', strict=False))
+        sources = get_drop_sources(chain)
+        if sources is None or source in sources:
             return False
         comment = comment.replace("'", "`")[:70]
-        source = str(ipaddress.ip_network(ip if '/' in ip else ip + '/32', strict=False))
         return subprocess.call(['iptables', '-A', chain, '-s', source, '-m', 'comment',
                               '--comment', comment, '-j', 'DROP'], stdout=subprocess.PIPE, stderr=subprocess.PIPE) == 0
     except: return False
@@ -850,6 +899,27 @@ def cleanup_expired_rules(chain, tracker, rule_ttl):
     return removed_count
 
 # Detection functions
+def extract_quoted_fields(line):
+    """Extract quoted fields from an Apache combined-log line."""
+    fields = re.findall(r'"((?:\\.|[^"\\])*)"', line)
+    return fields
+
+def extract_user_agent(line):
+    """Extract the User-Agent field from an Apache combined-log line."""
+    fields = extract_quoted_fields(line)
+    return fields[2] if len(fields) >= 3 else ''
+
+def threat_evidence_text(ip, line):
+    """Return a short request sample suitable for detection summaries."""
+    fields = extract_quoted_fields(line)
+    request = fields[0] if fields else '<unknown request>'
+    status_match = re.search(r'"\s+(\d{3})\s', line)
+    status = status_match.group(1) if status_match else '???'
+    user_agent = extract_user_agent(line) or '<unknown user-agent>'
+    return '{0} "{1}" {2} "{3}"'.format(
+        ip, request[:180], status, user_agent[:180]
+    )
+
 def is_legitimate_bot(user_agent):
     """Allowlisted crawler/service patterns, excluding AI crawler products."""
     if not user_agent:
@@ -883,30 +953,59 @@ def whitelist_match(subnet):
                 continue
     return None
 
+def dach_override_match(subnet):
+    """Return whether a supplied IP/network opts this range into country blocking."""
+    try:
+        network = ipaddress.ip_network(subnet, strict=False)
+    except ValueError:
+        return False
+    return any(network.overlaps(override) for override in DACH_OVERRIDE_RANGES)
+
 WHITELISTED_COUNTRY_THREATS = {}
+THREAT_EVIDENCE = defaultdict(list)
 
 def detect_threats(logs):
     WHITELISTED_COUNTRY_THREATS.clear()
+    THREAT_EVIDENCE.clear()
     threats = defaultdict(dict)
     for line in logs:
+        user_agent = extract_user_agent(line)
+        line_threat = False
+
         # Skip if request is from a legitimate bot
-        if is_legitimate_bot(line):
+        if is_legitimate_bot(user_agent):
             continue
         
         # 404 hammering
         if ' 404 ' in line:
             m = re.search(r'(\d+\.\d+\.\d+\.\d+)', line)
-            if m: threats[m.group(1)].setdefault('404', 0); threats[m.group(1)]['404'] += 1
+            if m:
+                threats[m.group(1)].setdefault('404', 0)
+                threats[m.group(1)]['404'] += 1
+                line_threat = True
         # Dangerous scans
         for pat, name in DANGEROUS_SCANS:
             if re.search(pat, line, re.I):
                 m = re.search(r'(\d+\.\d+\.\d+\.\d+)', line)
-                if m: threats[m.group(1)].setdefault('scans', {})[name] = threats[m.group(1)].get('scans', {}).get(name, 0) + 1
+                if m:
+                    threats[m.group(1)].setdefault('scans', {})[name] = threats[m.group(1)].get('scans', {}).get(name, 0) + 1
+                    line_threat = True
         # Bot agents (but not legitimate bots)
         for pat in BOT_AGENTS + AI_BOT_AGENTS:
-            if re.search(pat, line, re.I):
+            if re.search(pat, user_agent, re.I):
                 m = re.search(r'(\d+\.\d+\.\d+\.\d+)', line)
-                if m: threats[m.group(1)].setdefault('bot', 0); threats[m.group(1)]['bot'] += 1
+                if m:
+                    threats[m.group(1)].setdefault('bot', 0)
+                    threats[m.group(1)]['bot'] += 1
+                    line_threat = True
+
+        ip_match = re.search(r'^(\d+\.\d+\.\d+\.\d+)', line)
+        if line_threat and ip_match:
+            ip = ip_match.group(1)
+            if len(THREAT_EVIDENCE[ip]) < 3:
+                sample = threat_evidence_text(ip, line)
+                if sample not in THREAT_EVIDENCE[ip]:
+                    THREAT_EVIDENCE[ip].append(sample)
     
     # A /24 block is based on several distinct suspicious IPs, not one 404.
     suspicious = {
@@ -925,13 +1024,30 @@ def detect_threats(logs):
             continue
         match = whitelist_match(subnet)
         if match and match[0] == 'country':
-            WHITELISTED_COUNTRY_THREATS[subnet] = {
-                'country': match[1],
-                'ips': ips
-            }
+            if dach_override_match(subnet):
+                blockable[subnet] = ips
+            else:
+                WHITELISTED_COUNTRY_THREATS[subnet] = {
+                    'country': match[1],
+                    'ips': ips
+                }
         elif not match:
             blockable[subnet] = ips
     return blockable
+
+def print_threat_evidence(ips, limit=3):
+    """Print a few request samples from the suspicious addresses."""
+    samples = []
+    for ip, unused_data in ips:
+        for sample in THREAT_EVIDENCE.get(ip, []):
+            if sample not in samples:
+                samples.append(sample)
+            if len(samples) >= limit:
+                break
+        if len(samples) >= limit:
+            break
+    for sample in samples:
+        print('# Evidence: {0}'.format(sample))
 
 def threat_reason(ips):
     """Build a stable block reason from aggregated IP observations."""
@@ -1161,6 +1277,9 @@ print('# Country CIDR exclusions: {0} ({1} loaded CIDRs; {2})'.format(
     len(COUNTRY_RANGES),
     ', '.join(country.upper() for country in WHITELIST_COUNTRIES) or 'none'
 ))
+print('# Country exclusion overrides: {0}'.format(
+    ', '.join(str(network) for network in DACH_OVERRIDE_RANGES) or 'none'
+))
 print('# Legitimate bots protected: {0} patterns (Googlebot, Bingbot, etc)'.format(len(LEGIT_BOTS)))
 print('# ASN cache backend: {0}'.format(ASN_CACHE_BACKEND))
 print('# Rule TTL: {0} days ({1} seconds)'.format(int(RULE_TTL) // 86400, RULE_TTL))
@@ -1183,6 +1302,7 @@ if WHITELISTED_COUNTRY_THREATS:
         print('# Observed: {0} ({1}, {2}, {3} suspicious IPs; not blocked)'.format(
             subnet, data['country'], reason, len(data['ips'])
         ))
+        print_threat_evidence(data['ips'])
         log_event(
             "WHITELISTED_COUNTRY {0} | Country: {1} | Threat: {2} | "
             "IPs: {3} | Action: none".format(
@@ -1223,6 +1343,7 @@ for subnet in sorted(threats.keys())[:100]:
             subnet, threat_name, ip_count, asn, country
         ), "DRY-RUN")
         print('# Would add range: {0} ({1}, {2} suspicious IPs)'.format(subnet, threat_name, ip_count))
+        print_threat_evidence(ips)
         print('# sudo iptables -A {0} -s {1} -m comment --comment \'{2}\' -j DROP'.format(IPTABLES_CHAIN, subnet, comment[:70]))
         print()
     else:

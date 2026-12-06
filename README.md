@@ -25,13 +25,31 @@ expired rules are removed on later runs.
 Analyze without changing firewall rules:
 
 ```bash
-./block3_bot_blocker.sh
+./block3.sh
 ```
+
+Override downloaded country exclusions for a qualifying IP or network:
+
+```bash
+./block3.sh 203.0.113.42
+./block3.sh 203.0.113.0/24
+```
+
+An override can also be supplied as a comma-separated environment variable:
+
+```bash
+DACH_OVERRIDE_RANGES=203.0.113.42,198.51.100.0/24 ./block3.sh
+```
+
+The override only changes the country-zone decision. The matching `/24` must
+still meet `SUBNET_IP_THRESHOLD`, and `WHITELIST_RANGES` remains authoritative.
+For a single-IP override, a qualifying `/24` is blocked because blocking is
+based on `/24` groups.
 
 Apply rules:
 
 ```bash
-APPLY_RULES=1 sudo -A ./block3_bot_blocker.sh
+APPLY_RULES=1 sudo -A ./block3.sh
 ```
 
 Use another chain:
@@ -72,11 +90,15 @@ patterns or thresholds for the traffic handled by the server.
 ## Legitimate Bot Protection
 
 A line matching one of the legitimate-bot patterns is skipped by threat
-detection. Google search crawlers and other conventional search-engine crawlers
-are allowlisted by default. The built-in list also includes common preview and
-monitoring agents:
+detection. The script extracts the `User-Agent` from Apache combined-log
+lines, so crawler terms in the request path, referrer, host, or other metadata
+do not qualify a client as a legitimate or suspicious bot. Google search
+crawlers and other conventional search-engine crawlers are allowlisted by
+default. The built-in list also includes common preview and monitoring agents:
 
-- Googlebot, Bingbot, Yahoo Slurp, DuckDuckGo, Baiduspider, Yandexbot, AppleBot
+- Googlebot, AdsBot-Google, GoogleOther, Google-InspectionTool, Storebot-Google,
+  and other Google service crawler products
+- Bingbot, Yahoo Slurp, DuckDuckGo, Baiduspider, Yandexbot, AppleBot
 - Facebook, Twitter, LinkedIn, WhatsApp, Slack, Discord, and Telegram preview bots
 - Pingdom, UptimeRobot, PagerDuty, and StatusPage monitoring
 
@@ -86,7 +108,7 @@ from this allowlist and are evaluated by normal threat detection. This includes
 `Gemini-Deep-Research`, and `GoogleAgent-Mariner`. Their names are deliberately
 checked before broader crawler or service allowlist patterns.
 
-The matching is case-insensitive and applies to the complete log line.
+The matching is case-insensitive and applies only to the extracted `User-Agent`.
 
 ## `/24` Blocking Decision
 
@@ -94,17 +116,22 @@ Suspicious individual addresses are grouped by their first three IPv4 octets.
 A group is retained only when its distinct-IP count meets
 `SUBNET_IP_THRESHOLD`. The resulting source is `<first-three-octets>.0/24`.
 
-Excluded subnets are never proposed for blocking:
-
-- `WHITELIST_RANGES`, as comma-separated CIDRs;
-- `WHITELIST_COUNTRIES` CIDR zones when `DACH_EXCLUDE=1`.
+Subnets matching `WHITELIST_RANGES` are never proposed for blocking.
+Subnets matching `WHITELIST_COUNTRIES` CIDR zones are also excluded when
+`DACH_EXCLUDE=1`, unless an explicit country override matches.
 
 The default country list is
 `DE,AT,CH,NL,BE,LU,FR,IT,ES,PL,DK,SE,NO,FI,GB,IE`. Each country zone is
 downloaded and cached separately, then expanded into CIDRs used by
-`is_whitelisted()`. Set `DACH_EXCLUDE=0` to disable all downloaded country-zone
+`whitelist_match()`. Set `DACH_EXCLUDE=0` to disable all downloaded country-zone
 exclusions. The variable name is retained for backward compatibility, although
 it now controls more than DACH countries.
+
+IPv4 addresses or networks supplied as positional arguments, or through the
+comma-separated `DACH_OVERRIDE_RANGES` variable, override a matching country
+CIDR exclusion. The supplied target must overlap the suspicious `/24` selected
+by the normal detection process. A `WHITELIST_RANGES` match still prevents
+blocking.
 
 Qualifying attacks covered by a country whitelist are still reported in the run
 summary as `WHITELISTED COUNTRY ATTACKS`, including the subnet, country code,
@@ -137,6 +164,11 @@ the race where two executions check the same source and append simultaneously.
 The ASN summary counts all suspicious IPs in each reported `/24`, attributed to
 that `/24`'s representative ASN. It is a source-IP count rather than a count of
 blocked `/24` ranges.
+
+For each proposed or country-whitelisted `/24`, the output includes up to three
+`Evidence:` samples. Each sample shows the source IP, request, response status,
+and user agent that caused the detection, making unexpected bot classifications
+auditable without printing complete referrers or other log metadata.
 
 ### Block-reason comment schema
 
@@ -264,6 +296,7 @@ process output for warnings.
 | `WHITELIST_RANGES` | `212.77.224.0/19` | Comma-separated never-block CIDRs |
 | `WHITELIST_COUNTRIES` | `DE,AT,CH,NL,BE,LU,FR,IT,ES,PL,DK,SE,NO,FI,GB,IE` | Optional comma-separated country CIDR zones excluded from blocking; set it to an empty value for none |
 | `DACH_EXCLUDE` | `1` | Enable downloaded country CIDR exclusions |
+| `DACH_OVERRIDE_RANGES` | empty | Comma-separated IPv4 addresses/CIDRs allowed to override country CIDR exclusions |
 | `DACH_CACHE` | `/var/cache/apache-ip-scanner/countries` | Country CIDR cache directory |
 | `DACH_CACHE_TTL` | `2592000` | Country zone refresh interval in seconds |
 | `RULE_TTL` | `604800` | Rule lifetime in seconds |
