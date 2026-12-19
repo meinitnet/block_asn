@@ -7,6 +7,8 @@
 #   ./block3.sh [IP_OR_NETWORK ...]                             # Dry-run analysis
 #   ./block3.sh --whitelist-ip IP                               # Persistently allow an IP
 #   ./block3.sh --unwhitelist-ip IP                             # Remove an IP whitelist entry
+#   ./block3.sh --blacklist-ip IP                               # Persistently block an IP
+#   ./block3.sh --unblacklist-ip IP                             # Remove an IP blacklist entry
 #   IPTABLES_CHAIN=CUSTOM APPLY_RULES=1 sudo -A ./block3.sh 203.0.113.0/24
 #
 # Environment Variables:
@@ -39,7 +41,8 @@
 #   MYSQL_DATABASE     MySQL database (required for mysql backend)
 #
 # Block reason / iptables comment schema:
-#   Bot:<reason>[+<reason>]|IPs:<distinct-ip-count>|AS<asn>|C:<country>|<description>
+#   AS<asn>|<description>|Bot:<reason>[+<reason>]|IPs:<distinct-ip-count>|C:<country>
+#   Manual blacklist rule comment: Block3:ManualBlacklist
 #   Reasons: 404 | scans(<path-category>,...) | bot
 #   At most the first two reason types are recorded.
 #   Example: Bot:404+scans(Env,Git)|IPs:3|AS15169|C:US|Company
@@ -56,6 +59,8 @@ Usage:
     block3.sh [IP_OR_NETWORK ...]       Analyze logs (dry-run by default)
     block3.sh --whitelist-ip IPv4       Persistently allow one source IP
     block3.sh --unwhitelist-ip IPv4     Remove one IP from the whitelist
+    block3.sh --blacklist-ip IPv4       Persistently block one source IP
+    block3.sh --unblacklist-ip IPv4     Remove one IP from the blacklist
     block3.sh -h, --help                Show this help
 
 Positional IPs and networks override downloaded country exclusions for the
@@ -229,9 +234,12 @@ WHITELIST_COUNTRIES = [
     if re.match(r'^[A-Za-z]{2}$', item.strip())
 ]
 DACH_EXCLUDE = os.environ.get("DACH_EXCLUDE", "1") == "1"
-WHITELIST_ACTION = None
+IP_LIST_ACTION = None
 WHITELIST_IP = None
-if len(sys.argv) > 1 and sys.argv[1] in ('--whitelist-ip', '--unwhitelist-ip'):
+IP_LIST_ACTIONS = (
+    '--whitelist-ip', '--unwhitelist-ip', '--blacklist-ip', '--unblacklist-ip'
+)
+if len(sys.argv) > 1 and sys.argv[1] in IP_LIST_ACTIONS:
     if len(sys.argv) != 3:
         print('# ERROR: {0} requires one IPv4 address'.format(sys.argv[1]), file=sys.stderr)
         sys.exit(1)
@@ -242,13 +250,13 @@ if len(sys.argv) > 1 and sys.argv[1] in ('--whitelist-ip', '--unwhitelist-ip'):
     except ValueError:
         print('# ERROR: Invalid IPv4 address: {0}'.format(sys.argv[2]), file=sys.stderr)
         sys.exit(1)
-    WHITELIST_ACTION = sys.argv[1]
+    IP_LIST_ACTION = sys.argv[1]
 
 DACH_OVERRIDE_INPUTS = [
     item.strip()
     for item in os.environ.get("DACH_OVERRIDE_RANGES", "").split(',')
     if item.strip()
-] + ([] if WHITELIST_ACTION else sys.argv[1:])
+] + ([] if IP_LIST_ACTION else sys.argv[1:])
 DACH_OVERRIDE_RANGES = []
 for override_input in DACH_OVERRIDE_INPUTS:
     try:
@@ -730,27 +738,30 @@ class MySQLRuleTracker:
                 subnet, error
             ), file=sys.stderr)
 
-class IPWhitelistStore:
-    """Persist explicitly allowed client IPs in the selected database."""
-    def __init__(self):
+class IPAddressStore:
+    """Persist exact IPv4 allow/deny entries in the selected database."""
+    def __init__(self, table_name):
+        if table_name not in ('ip_whitelist', 'ip_blacklist'):
+            raise ValueError('Invalid IP list table')
+        self.table_name = table_name
         if ASN_CACHE_BACKEND == "mysql":
             conn = mysql_backend.connect()
             try:
                 cursor = conn.cursor()
-                cursor.execute('''CREATE TABLE IF NOT EXISTS ip_whitelist (
+                cursor.execute('''CREATE TABLE IF NOT EXISTS {0} (
                     ip VARCHAR(45) NOT NULL PRIMARY KEY,
                     added_at DOUBLE NOT NULL
-                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4''')
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4'''.format(self.table_name))
                 conn.commit()
             finally:
                 conn.close()
         else:
             conn = sqlite3.connect(ASN_CACHE, timeout=5)
             try:
-                conn.execute('''CREATE TABLE IF NOT EXISTS ip_whitelist (
+                conn.execute('''CREATE TABLE IF NOT EXISTS {0} (
                     ip TEXT PRIMARY KEY,
                     added_at REAL NOT NULL
-                )''')
+                )'''.format(self.table_name))
                 conn.commit()
             finally:
                 conn.close()
@@ -760,13 +771,15 @@ class IPWhitelistStore:
             conn = mysql_backend.connect()
             try:
                 cursor = conn.cursor()
-                cursor.execute('SELECT ip FROM ip_whitelist')
+                cursor.execute('SELECT ip FROM {0}'.format(self.table_name))
                 return set(row[0] for row in cursor.fetchall())
             finally:
                 conn.close()
         conn = sqlite3.connect(ASN_CACHE, timeout=5)
         try:
-            return set(row[0] for row in conn.execute('SELECT ip FROM ip_whitelist'))
+            return set(row[0] for row in conn.execute(
+                'SELECT ip FROM {0}'.format(self.table_name)
+            ))
         finally:
             conn.close()
 
@@ -776,7 +789,9 @@ class IPWhitelistStore:
             try:
                 cursor = conn.cursor()
                 cursor.execute(
-                    'INSERT IGNORE INTO ip_whitelist (ip, added_at) VALUES (%s, %s)',
+                    'INSERT IGNORE INTO {0} (ip, added_at) VALUES (%s, %s)'.format(
+                        self.table_name
+                    ),
                     (ip, time.time())
                 )
                 conn.commit()
@@ -786,7 +801,9 @@ class IPWhitelistStore:
         conn = sqlite3.connect(ASN_CACHE, timeout=5)
         try:
             cursor = conn.execute(
-                'INSERT OR IGNORE INTO ip_whitelist (ip, added_at) VALUES (?, ?)',
+                'INSERT OR IGNORE INTO {0} (ip, added_at) VALUES (?, ?)'.format(
+                    self.table_name
+                ),
                 (ip, time.time())
             )
             conn.commit()
@@ -799,14 +816,19 @@ class IPWhitelistStore:
             conn = mysql_backend.connect()
             try:
                 cursor = conn.cursor()
-                cursor.execute('DELETE FROM ip_whitelist WHERE ip = %s', (ip,))
+                cursor.execute(
+                    'DELETE FROM {0} WHERE ip = %s'.format(self.table_name),
+                    (ip,)
+                )
                 conn.commit()
                 return cursor.rowcount > 0
             finally:
                 conn.close()
         conn = sqlite3.connect(ASN_CACHE, timeout=5)
         try:
-            cursor = conn.execute('DELETE FROM ip_whitelist WHERE ip = ?', (ip,))
+            cursor = conn.execute(
+                'DELETE FROM {0} WHERE ip = ?'.format(self.table_name), (ip,)
+            )
             conn.commit()
             return cursor.rowcount > 0
         finally:
@@ -814,20 +836,30 @@ class IPWhitelistStore:
 
 asn_cache = MySQLASNCache() if ASN_CACHE_BACKEND == "mysql" else ASNCache(ASN_CACHE)
 try:
-    ip_whitelist_store = IPWhitelistStore()
+    ip_whitelist_store = IPAddressStore('ip_whitelist')
+    ip_blacklist_store = IPAddressStore('ip_blacklist')
     WHITELISTED_IPS = ip_whitelist_store.load()
+    BLACKLISTED_IPS = ip_blacklist_store.load()
 except Exception as error:
     print('# ERROR: Could not load IP whitelist: {0}'.format(error), file=sys.stderr)
     sys.exit(1)
 
-if WHITELIST_ACTION:
+if IP_LIST_ACTION:
     try:
-        if WHITELIST_ACTION == '--whitelist-ip':
+        if IP_LIST_ACTION == '--whitelist-ip':
             changed = ip_whitelist_store.add(WHITELIST_IP)
+            ip_blacklist_store.remove(WHITELIST_IP)
             action = 'Added' if changed else 'Already whitelisted'
-        else:
+        elif IP_LIST_ACTION == '--unwhitelist-ip':
             changed = ip_whitelist_store.remove(WHITELIST_IP)
             action = 'Removed' if changed else 'Was not whitelisted'
+        elif IP_LIST_ACTION == '--blacklist-ip':
+            changed = ip_blacklist_store.add(WHITELIST_IP)
+            ip_whitelist_store.remove(WHITELIST_IP)
+            action = 'Added to blacklist' if changed else 'Already blacklisted'
+        else:
+            changed = ip_blacklist_store.remove(WHITELIST_IP)
+            action = 'Removed from blacklist' if changed else 'Was not blacklisted'
         print('# {0}: {1}'.format(action, WHITELIST_IP))
     except Exception as error:
         print('# ERROR: Could not update IP whitelist: {0}'.format(error), file=sys.stderr)
@@ -1297,6 +1329,17 @@ def threat_reason(ips):
             reasons.append(threat_type)
     return '+'.join(reasons[:2])
 
+def build_rule_comment(threat_name, ip_count, asn, country, description):
+    reason = (threat_name or 'unknown')[:20]
+    asn_name = re.sub(r'\s+', ' ', description or 'UNKNOWN').strip()
+    asn_name = asn_name.replace("'", "`")
+    prefix = 'AS{0}|'.format(asn)
+    suffix = '|Bot:{0}|IPs:{1}|C:{2}'.format(reason, ip_count, country)
+    name_length = 70 - len(prefix) - len(suffix) - 1
+    return '{0}{1}|{2}'.format(
+        prefix, asn_name[:max(1, name_length)], suffix.lstrip('|')
+    )[:70]
+
 # Read logs
 def read_logs():
     logs = []
@@ -1439,6 +1482,22 @@ def get_asn(ip):
     asn_cache.set(ip, asn, company, country)
     return asn, company, country
 
+def filter_asn_whitelisted_countries(threats):
+    """Exclude candidate /24s whose representative IP belongs to a whitelisted country."""
+    if not DACH_EXCLUDE or not WHITELIST_COUNTRIES:
+        return
+    for subnet in list(threats.keys()):
+        if dach_override_match(subnet):
+            continue
+        representative_ip = threats[subnet][0][0]
+        unused_asn, unused_company, country = get_asn(representative_ip)
+        country_code = str(country).lower()
+        if country_code in WHITELIST_COUNTRIES:
+            WHITELISTED_COUNTRY_THREATS[subnet] = {
+                'country': country_code.upper(),
+                'ips': threats.pop(subnet)
+            }
+
 # Main
 print('# ' + '='*68)
 print('# Bot Attack Detector & Blocker')
@@ -1496,6 +1555,7 @@ if duplicate_log_lines:
     ))
 
 threats = detect_threats(logs)
+filter_asn_whitelisted_countries(threats)
 print('# Found {0} threat /24 ranges'.format(len(threats)))
 log_event("Found {0} threat /24 ranges | Threshold: {1}+ IPs per subnet | TTL: {2} days".format(
     len(threats), SUBNET_IP_THRESHOLD, int(RULE_TTL) // 86400
@@ -1543,7 +1603,7 @@ if WHITELISTED_COUNTRY_THREATS:
         )
     print()
 
-if not threats:
+if not threats and not BLACKLISTED_IPS:
     message = "No blockable threats detected"
     if WHITELISTED_COUNTRY_THREATS:
         message += " (whitelisted-country attacks reported above)"
@@ -1560,13 +1620,48 @@ rules = 0
 rules_skipped = 0
 asn_count = defaultdict(int)
 
+if BLACKLISTED_IPS:
+    print('# MANUAL BLACKLIST RULES')
+    for blacklist_ip in sorted(BLACKLISTED_IPS):
+        try:
+            address = str(ipaddress.ip_address(blacklist_ip))
+        except ValueError:
+            print('# WARNING: Ignoring invalid blacklist IP: {0}'.format(
+                blacklist_ip
+            ), file=sys.stderr)
+            continue
+        source = address + '/32'
+        comment = 'Block3:ManualBlacklist'
+        if DRY_RUN:
+            log_event("WOULD_ADD {0} | Source: manual blacklist".format(
+                source
+            ), "DRY-RUN")
+            print('# Would add blacklist IP: {0}'.format(source))
+            print('# sudo iptables -A {0} -s {1} -m comment --comment \'{2}\' -j DROP'.format(
+                IPTABLES_CHAIN, source, comment
+            ))
+        elif rule_exists(IPTABLES_CHAIN, source):
+            log_event("EXISTS {0} | Manual blacklist rule already present".format(
+                source
+            ), "INFO")
+            print('# Rule already exists: {0} (manual blacklist)'.format(source))
+            rules_skipped += 1
+        elif add_rule(IPTABLES_CHAIN, source, comment):
+            rule_tracker.add_rule(source, 'MANUAL', comment, int(RULE_TTL))
+            log_event("BLOCKED {0} | Source: manual blacklist".format(
+                source
+            ), "BLOCKED")
+            print('# Added blacklist IP: {0}'.format(source))
+            rules += 1
+    print()
+
 for subnet in sorted(threats.keys())[:100]:
     ips = threats[subnet]
     ip_count = len(ips)
     threat_name = threat_reason(ips)
     ip = ips[0][0]
     asn, description, country = get_asn(ip)
-    comment = 'Bot:{0}|IPs:{1}|AS{2}|C:{3}|{4}'.format(
+    comment = build_rule_comment(
         threat_name, ip_count, asn, country, description
     )
     
@@ -1608,15 +1703,19 @@ print('# ' + '='*68)
 print('# SUMMARY')
 print('# ' + '='*68)
 print('# Total /24 ranges: {0}'.format(len(threats)))
-print('# Rules applied: {0}'.format(rules if not DRY_RUN else len(threats)))
+print('# Manual blacklist entries: {0}'.format(len(BLACKLISTED_IPS)))
+print('# Rules applied: {0}'.format(
+    rules if not DRY_RUN else len(threats) + len(BLACKLISTED_IPS)
+))
 print('# Duplicate rules skipped: {0}'.format(rules_skipped))
 print('# Existing duplicate rules removed: {0}'.format(duplicates_removed))
 print('# Expired rules removed: {0}'.format(expired_removed if not DRY_RUN else 0))
 print('# Mode: {0}'.format('LIVE' if not DRY_RUN else 'DRY RUN'))
 print()
 
-log_event("Summary | Total ranges: {0} | Rules applied: {1} | Expired removed: {2}".format(
-    len(threats), rules if not DRY_RUN else 0, expired_removed if not DRY_RUN else 0
+log_event("Summary | Total ranges: {0} | Manual blacklist: {1} | Rules applied: {2} | Expired removed: {3}".format(
+    len(threats), len(BLACKLISTED_IPS), rules if not DRY_RUN else 0,
+    expired_removed if not DRY_RUN else 0
 ))
 log_event("Duplicate rules skipped: {0}".format(
     rules_skipped

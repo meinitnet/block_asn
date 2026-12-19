@@ -48,23 +48,52 @@ still meet `SUBNET_IP_THRESHOLD`, and `WHITELIST_RANGES` remains authoritative.
 For a single-IP override, a qualifying `/24` is blocked because blocking is
 based on `/24` groups.
 
-Manage the persistent exact-IP whitelist:
+Manage persistent exact-IP whitelist and blacklist entries:
 
 ```bash
 ./block3.sh --whitelist-ip 103.26.136.30
 ./block3.sh --unwhitelist-ip 103.26.136.30
+./block3.sh --blacklist-ip 198.51.100.42
+./block3.sh --unblacklist-ip 198.51.100.42
 ```
 
-Whitelisted IPs are excluded from all threat scoring. Entries are stored in the
-`ip_whitelist` table in the selected ASN database and have no automatic expiry.
-This does not remove a `/24` drop rule already installed in iptables; such a
-rule must be removed or adjusted separately.
+Whitelisted IPs are excluded from threat scoring. Blacklisted IPs are added as
+exact `/32` drop rules on the next live run. Both list types have no automatic
+database expiry. Moving an IP to one list removes it from the other. Removing a
+list entry does not delete an already-installed iptables rule immediately; an
+existing rule must be removed separately or allowed to expire.
 
 Apply rules:
 
 ```bash
 APPLY_RULES=1 sudo -A ./block3.sh
 ```
+
+## DHTML IP Manager
+
+`web/index.php` provides a Bootstrap 5 DHTML interface for adding, moving, and
+removing IPv4 entries in the MySQL `ip_whitelist` and `ip_blacklist` tables.
+Serve the `web` directory over HTTPS with PHP and the `mysqli` extension. The
+page refuses to start unless `BLOCK3_WEB_PASSWORD` is set.
+
+Configure the web server process with:
+
+```text
+BLOCK3_WEB_USERNAME=block3
+BLOCK3_WEB_PASSWORD=a-long-random-password
+MYSQL_HOST=127.0.0.1
+MYSQL_PORT=3306
+MYSQL_USER=block3
+MYSQL_PASSWORD=database-password
+MYSQL_DATABASE=block3
+```
+
+The interface uses HTTP Basic authentication, a per-session CSRF token,
+parameterized SQL, IPv4 validation, and transactions for moves between lists.
+It loads the Bootstrap stylesheet from jsDelivr. Restrict access to the page to
+trusted administrators and never serve it over plain HTTP. A database change is
+reflected in iptables on the next live Block3 run; the web process should not
+receive firewall privileges.
 
 Use another chain:
 
@@ -343,9 +372,10 @@ The optional backend requires PyMySQL:
 python3 -m pip install PyMySQL
 ```
 
-The SQLite `ip_whitelist` table is created in `ASN_CACHE`; with MySQL selected,
-the same table is created in `MYSQL_DATABASE`. Whitelist management commands
-use the configured backend and can be run without starting a log scan.
+The SQLite `ip_whitelist` and `ip_blacklist` tables are created in
+`ASN_CACHE`; with MySQL selected, both tables are created in `MYSQL_DATABASE`.
+List management commands and the DHTML interface use the configured backend.
+The CLI commands can run without starting a log scan.
 
 Configure it with separate connection variables:
 
