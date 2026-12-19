@@ -10,12 +10,14 @@ A `/24` is reported or blocked only when:
 
 1. At least `SUBNET_IP_THRESHOLD` distinct IPs in that `/24` are suspicious
    (default: `3`).
-2. Each suspicious IP has at least one of:
+2. Each suspicious IP appears in both the access log and the error log, and is
+  not present in the persistent IP whitelist.
+3. Each suspicious IP has at least one of:
    - `IP_404_THRESHOLD` or more `404` responses (default: `10`);
    - one or more requests matching a dangerous-path pattern;
    - one or more requests matching a suspicious bot pattern.
-3. The subnet is not covered by `WHITELIST_RANGES` or the enabled country ranges.
-4. The matching log line does not match a legitimate-bot pattern.
+4. The subnet is not covered by `WHITELIST_RANGES` or the enabled country ranges.
+5. The matching log line does not match a legitimate-bot pattern.
 
 In live mode, rules expire after `RULE_TTL` seconds (default: seven days) and
 expired rules are removed on later runs.
@@ -45,6 +47,18 @@ The override only changes the country-zone decision. The matching `/24` must
 still meet `SUBNET_IP_THRESHOLD`, and `WHITELIST_RANGES` remains authoritative.
 For a single-IP override, a qualifying `/24` is blocked because blocking is
 based on `/24` groups.
+
+Manage the persistent exact-IP whitelist:
+
+```bash
+./block3.sh --whitelist-ip 103.26.136.30
+./block3.sh --unwhitelist-ip 103.26.136.30
+```
+
+Whitelisted IPs are excluded from all threat scoring. Entries are stored in the
+`ip_whitelist` table in the selected ASN database and have no automatic expiry.
+This does not remove a `/24` drop rule already installed in iptables; such a
+rule must be removed or adjusted separately.
 
 Apply rules:
 
@@ -109,6 +123,13 @@ from this allowlist and are evaluated by normal threat detection. This includes
 checked before broader crawler or service allowlist patterns.
 
 The matching is case-insensitive and applies only to the extracted `User-Agent`.
+Claude, Anthropic, OpenAI, ChatGPT, Grok, and xAI user agents are **not**
+blanket-allowlisted, but their names alone do not trigger the generic `bot`
+user-agent rule. Requests are still subject to dangerous-path and API-abuse
+checks. Normal WordPress XML-RPC or REST API calls are neutral unless they
+repeatedly enumerate users, repeatedly fail, or also trigger 404/traversal
+rules. Directory traversal, `.env`, config, and secret-file probes remain
+harmful regardless of the User-Agent.
 
 ## `/24` Blocking Decision
 
@@ -293,6 +314,7 @@ process output for warnings.
 | `MYSQL_DATABASE` | empty | MySQL database; required when MySQL is enabled |
 | `SUBNET_IP_THRESHOLD` | `3` | Distinct suspicious IPs required per `/24` |
 | `IP_404_THRESHOLD` | `10` | 404 responses required to classify one IP |
+| `API_PATH_THRESHOLD` | `10` | Repeated WordPress API enumeration or failed XML-RPC requests required |
 | `WHITELIST_RANGES` | `212.77.224.0/19` | Comma-separated never-block CIDRs |
 | `WHITELIST_COUNTRIES` | `DE,AT,CH,NL,BE,LU,FR,IT,ES,PL,DK,SE,NO,FI,GB,IE` | Optional comma-separated country CIDR zones excluded from blocking; set it to an empty value for none |
 | `DACH_EXCLUDE` | `1` | Enable downloaded country CIDR exclusions |
@@ -320,6 +342,10 @@ The optional backend requires PyMySQL:
 ```bash
 python3 -m pip install PyMySQL
 ```
+
+The SQLite `ip_whitelist` table is created in `ASN_CACHE`; with MySQL selected,
+the same table is created in `MYSQL_DATABASE`. Whitelist management commands
+use the configured backend and can be run without starting a log scan.
 
 Configure it with separate connection variables:
 

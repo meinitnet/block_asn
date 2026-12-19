@@ -5,6 +5,8 @@
 #
 # Usage:
 #   ./block3.sh [IP_OR_NETWORK ...]                             # Dry-run analysis
+#   ./block3.sh --whitelist-ip IP                               # Persistently allow an IP
+#   ./block3.sh --unwhitelist-ip IP                             # Remove an IP whitelist entry
 #   IPTABLES_CHAIN=CUSTOM APPLY_RULES=1 sudo -A ./block3.sh 203.0.113.0/24
 #
 # Environment Variables:
@@ -17,6 +19,7 @@
 #   ASN_CACHE          SQLite cache path (default: /var/cache/apache-ip-scanner/asn_cache.db)
 #   SUBNET_IP_THRESHOLD  Distinct suspicious IPs in a /24 required (default: 3)
 #   IP_404_THRESHOLD   404s from one IP required for it to be suspicious (default: 10)
+#   API_PATH_THRESHOLD Repeated WordPress API enumeration/XML-RPC failures required (default: 10)
 #   WHITELIST_RANGES   Comma-separated CIDRs never to block (default: 212.77.224.0/19)
 #   WHITELIST_COUNTRIES Optional comma-separated country codes excluded from blocking.
 #                       Unset: defaults to DE,AT,CH,NL,BE,LU,FR,IT,ES,PL,DK,SE,NO,FI,GB,IE.
@@ -45,6 +48,49 @@
 
 set -e
 
+show_help() {
+        cat <<'HELP'
+Block3 Bot Blocker
+
+Usage:
+    block3.sh [IP_OR_NETWORK ...]       Analyze logs (dry-run by default)
+    block3.sh --whitelist-ip IPv4       Persistently allow one source IP
+    block3.sh --unwhitelist-ip IPv4     Remove one IP from the whitelist
+    block3.sh -h, --help                Show this help
+
+Positional IPs and networks override downloaded country exclusions for the
+matching /24. They do not add an IP to the persistent whitelist.
+
+Environment:
+    APPLY_RULES=1                       Apply firewall rules (requires root)
+    IPTABLES_CHAIN=NAME                 Firewall chain (default: BOTBLOCK)
+    LOGFILE=PATH                        Apache access log
+    ERRORLOG=PATH                       Apache error log
+    LOG_LINES=COUNT                     Lines per log; 0 reads all (default: 1000)
+    ASN_CACHE_BACKEND=sqlite|mysql      Storage backend (default: sqlite)
+    ASN_CACHE=PATH                      SQLite database path
+    SUBNET_IP_THRESHOLD=COUNT           Suspicious IPs required per /24 (default: 3)
+    IP_404_THRESHOLD=COUNT              404s required per IP (default: 10)
+    API_PATH_THRESHOLD=COUNT            Repeated API abuse hits required (default: 10)
+    WHITELIST_RANGES=CIDRS              CIDRs that are never blocked
+    WHITELIST_COUNTRIES=CODES           Countries excluded from blocking
+    DACH_EXCLUDE=0|1                    Enable downloaded country exclusions
+    DACH_OVERRIDE_RANGES=IPS_OR_CIDRS   Country exclusion overrides
+    RULE_TTL=SECONDS                    Firewall rule lifetime (default: 604800)
+    CLEANUP_RULES=0|1                   Remove expired rules (default: 1)
+    BLOCKER_LOG=PATH                    Decision log path
+
+For MySQL, also set MYSQL_HOST, MYSQL_PORT, MYSQL_USER, MYSQL_PASSWORD, and
+MYSQL_DATABASE. Persistent IP whitelist entries are stored in the selected
+database and do not expire automatically.
+HELP
+}
+
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+        show_help
+        exit 0
+fi
+
 export IPTABLES_CHAIN="${IPTABLES_CHAIN:-BOTBLOCK}"
 export APPLY_RULES="${APPLY_RULES:-0}"
 export LOGFILE="${LOGFILE:-/var/log/apache2/access.log}"
@@ -57,6 +103,7 @@ export ASN_CACHE_BACKEND="${ASN_CACHE_BACKEND:-sqlite}"
 export ASN_CACHE="${ASN_CACHE:-/var/cache/apache-ip-scanner/asn_cache.db}"
 export SUBNET_IP_THRESHOLD="${SUBNET_IP_THRESHOLD:-3}"
 export IP_404_THRESHOLD="${IP_404_THRESHOLD:-10}"
+export API_PATH_THRESHOLD="${API_PATH_THRESHOLD:-10}"
 export WHITELIST_RANGES="${WHITELIST_RANGES:-212.77.224.0/19}"
 export WHITELIST_COUNTRIES="${WHITELIST_COUNTRIES-DE,AT,CH,NL,BE,LU,FR,IT,ES,PL,DK,SE,NO,FI,GB,IE}"
 export DACH_EXCLUDE="${DACH_EXCLUDE:-1}"
@@ -75,7 +122,7 @@ export MYSQL_DATABASE="${MYSQL_DATABASE:-}"
 export DRY_RUN=$([ "$APPLY_RULES" = "1" ] && echo "0" || echo "1")
 
 # Validate numeric thresholds
-if ! [[ "$SUBNET_IP_THRESHOLD" =~ ^[1-9][0-9]*$ ]] || ! [[ "$IP_404_THRESHOLD" =~ ^[1-9][0-9]*$ ]]; then
+if ! [[ "$SUBNET_IP_THRESHOLD" =~ ^[1-9][0-9]*$ ]] || ! [[ "$IP_404_THRESHOLD" =~ ^[1-9][0-9]*$ ]] || ! [[ "$API_PATH_THRESHOLD" =~ ^[1-9][0-9]*$ ]]; then
     echo "# ERROR: thresholds must be positive integers" >&2
     exit 1
 fi
@@ -134,7 +181,7 @@ fi
 {
     echo "# [$(date '+%Y-%m-%d %H:%M:%S')] Block3 Bot Blocker started"
     echo "# Chain: $IPTABLES_CHAIN | Mode: $([ "$APPLY_RULES" = "1" ] && echo "LIVE" || echo "DRY-RUN")"
-    echo "# Thresholds: 404s=$IP_404_THRESHOLD, IPs/subnet=$SUBNET_IP_THRESHOLD"
+    echo "# Thresholds: 404s=$IP_404_THRESHOLD, API paths=$API_PATH_THRESHOLD, IPs/subnet=$SUBNET_IP_THRESHOLD"
     echo "# ---"
 } >> "$BLOCKER_LOG" 2>/dev/null || {
     echo "# WARNING: Cannot write to $BLOCKER_LOG, using temp location"
@@ -143,7 +190,7 @@ fi
     {
         echo "# [$(date '+%Y-%m-%d %H:%M:%S')] Block3 Bot Blocker started (fallback log)"
         echo "# Chain: $IPTABLES_CHAIN | Mode: $([ "$APPLY_RULES" = "1" ] && echo "LIVE" || echo "DRY-RUN")"
-        echo "# Thresholds: 404s=$IP_404_THRESHOLD, IPs/subnet=$SUBNET_IP_THRESHOLD"
+        echo "# Thresholds: 404s=$IP_404_THRESHOLD, API paths=$API_PATH_THRESHOLD, IPs/subnet=$SUBNET_IP_THRESHOLD"
         echo "# Original log path: /var/log/block3_bot_blocker.log"
         echo "# ---"
     } >> "$BLOCKER_LOG"
@@ -171,6 +218,7 @@ LOG_LINES = int(os.environ.get("LOG_LINES", "1000"))
 ASN_CACHE = os.environ.get("ASN_CACHE", "/var/cache/apache-ip-scanner/asn_cache.db")
 SUBNET_IP_THRESHOLD = int(os.environ.get("SUBNET_IP_THRESHOLD", "3"))
 IP_404_THRESHOLD = int(os.environ.get("IP_404_THRESHOLD", "10"))
+API_PATH_THRESHOLD = int(os.environ.get("API_PATH_THRESHOLD", "10"))
 WHITELIST_RANGES = [
     item.strip() for item in os.environ.get("WHITELIST_RANGES", "").split(',')
     if item.strip()
@@ -181,11 +229,26 @@ WHITELIST_COUNTRIES = [
     if re.match(r'^[A-Za-z]{2}$', item.strip())
 ]
 DACH_EXCLUDE = os.environ.get("DACH_EXCLUDE", "1") == "1"
+WHITELIST_ACTION = None
+WHITELIST_IP = None
+if len(sys.argv) > 1 and sys.argv[1] in ('--whitelist-ip', '--unwhitelist-ip'):
+    if len(sys.argv) != 3:
+        print('# ERROR: {0} requires one IPv4 address'.format(sys.argv[1]), file=sys.stderr)
+        sys.exit(1)
+    try:
+        WHITELIST_IP = str(ipaddress.ip_address(sys.argv[2]))
+        if ipaddress.ip_address(WHITELIST_IP).version != 4:
+            raise ValueError('IPv4 address required')
+    except ValueError:
+        print('# ERROR: Invalid IPv4 address: {0}'.format(sys.argv[2]), file=sys.stderr)
+        sys.exit(1)
+    WHITELIST_ACTION = sys.argv[1]
+
 DACH_OVERRIDE_INPUTS = [
     item.strip()
     for item in os.environ.get("DACH_OVERRIDE_RANGES", "").split(',')
     if item.strip()
-] + sys.argv[1:]
+] + ([] if WHITELIST_ACTION else sys.argv[1:])
 DACH_OVERRIDE_RANGES = []
 for override_input in DACH_OVERRIDE_INPUTS:
     try:
@@ -214,6 +277,7 @@ MYSQL_PORT = int(os.environ.get("MYSQL_PORT", "3306"))
 MYSQL_USER = os.environ.get("MYSQL_USER", "")
 MYSQL_PASSWORD = os.environ.get("MYSQL_PASSWORD", "")
 MYSQL_DATABASE = os.environ.get("MYSQL_DATABASE", "")
+
 if ASN_CACHE_BACKEND == "sqlite":
     import sqlite3
 
@@ -232,11 +296,23 @@ def log_event(msg, level="INFO"):
 DANGEROUS_SCANS = [
     (r'/admin[s]?/', 'Admin'), (r'/\.git/', 'Git'), (r'/\.svn/', 'SVN'),
     (r'/\.env', 'Env'), (r'/wp-config\.php', 'WPConfig'), (r'/web\.config', 'WebConfig'),
-    (r'/\.aws', 'AWS'), (r'/phpmyadmin', 'PhpMyAdmin'), (r'/xmlrpc\.php', 'XMLRPC'),
-    (r'/wp-json', 'WPJson'), (r'/actuator', 'SpringBoot'), (r'/(db|backup)\.(sql|zip)', 'Backup'),
+    (r'/\.aws', 'AWS'), (r'/phpmyadmin', 'PhpMyAdmin'), (r'/actuator', 'SpringBoot'),
+    (r'/(db|backup)\.(sql|zip)', 'Backup'),
+    (r'(?:\.\./|%2e%2e(?:%2f|/)|%252e)', 'Traversal'),
 ]
 BOT_AGENTS = [r'curl', r'wget', r'nikto', r'sqlmap', r'nmap', r'masscan', r'python-requests',
               r'scanner', r'crawler', r'bot', r'spider', r'zap', r'nessus', r'qualys']
+
+# AI/API providers are contextual clients, not trusted crawlers.  Their user-agent
+# alone must never suppress WordPress scanning behavior.
+AI_API_AGENTS = [
+    r'Claude',
+    r'Anthropic',
+    r'OpenAI',
+    r'ChatGPT',
+    r'Grok',
+    r'xAI',
+]
 
 # Search and service crawlers that are allowed by default.
 LEGIT_BOTS = [
@@ -654,7 +730,109 @@ class MySQLRuleTracker:
                 subnet, error
             ), file=sys.stderr)
 
+class IPWhitelistStore:
+    """Persist explicitly allowed client IPs in the selected database."""
+    def __init__(self):
+        if ASN_CACHE_BACKEND == "mysql":
+            conn = mysql_backend.connect()
+            try:
+                cursor = conn.cursor()
+                cursor.execute('''CREATE TABLE IF NOT EXISTS ip_whitelist (
+                    ip VARCHAR(45) NOT NULL PRIMARY KEY,
+                    added_at DOUBLE NOT NULL
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4''')
+                conn.commit()
+            finally:
+                conn.close()
+        else:
+            conn = sqlite3.connect(ASN_CACHE, timeout=5)
+            try:
+                conn.execute('''CREATE TABLE IF NOT EXISTS ip_whitelist (
+                    ip TEXT PRIMARY KEY,
+                    added_at REAL NOT NULL
+                )''')
+                conn.commit()
+            finally:
+                conn.close()
+
+    def load(self):
+        if ASN_CACHE_BACKEND == "mysql":
+            conn = mysql_backend.connect()
+            try:
+                cursor = conn.cursor()
+                cursor.execute('SELECT ip FROM ip_whitelist')
+                return set(row[0] for row in cursor.fetchall())
+            finally:
+                conn.close()
+        conn = sqlite3.connect(ASN_CACHE, timeout=5)
+        try:
+            return set(row[0] for row in conn.execute('SELECT ip FROM ip_whitelist'))
+        finally:
+            conn.close()
+
+    def add(self, ip):
+        if ASN_CACHE_BACKEND == "mysql":
+            conn = mysql_backend.connect()
+            try:
+                cursor = conn.cursor()
+                cursor.execute(
+                    'INSERT IGNORE INTO ip_whitelist (ip, added_at) VALUES (%s, %s)',
+                    (ip, time.time())
+                )
+                conn.commit()
+                return cursor.rowcount > 0
+            finally:
+                conn.close()
+        conn = sqlite3.connect(ASN_CACHE, timeout=5)
+        try:
+            cursor = conn.execute(
+                'INSERT OR IGNORE INTO ip_whitelist (ip, added_at) VALUES (?, ?)',
+                (ip, time.time())
+            )
+            conn.commit()
+            return cursor.rowcount > 0
+        finally:
+            conn.close()
+
+    def remove(self, ip):
+        if ASN_CACHE_BACKEND == "mysql":
+            conn = mysql_backend.connect()
+            try:
+                cursor = conn.cursor()
+                cursor.execute('DELETE FROM ip_whitelist WHERE ip = %s', (ip,))
+                conn.commit()
+                return cursor.rowcount > 0
+            finally:
+                conn.close()
+        conn = sqlite3.connect(ASN_CACHE, timeout=5)
+        try:
+            cursor = conn.execute('DELETE FROM ip_whitelist WHERE ip = ?', (ip,))
+            conn.commit()
+            return cursor.rowcount > 0
+        finally:
+            conn.close()
+
 asn_cache = MySQLASNCache() if ASN_CACHE_BACKEND == "mysql" else ASNCache(ASN_CACHE)
+try:
+    ip_whitelist_store = IPWhitelistStore()
+    WHITELISTED_IPS = ip_whitelist_store.load()
+except Exception as error:
+    print('# ERROR: Could not load IP whitelist: {0}'.format(error), file=sys.stderr)
+    sys.exit(1)
+
+if WHITELIST_ACTION:
+    try:
+        if WHITELIST_ACTION == '--whitelist-ip':
+            changed = ip_whitelist_store.add(WHITELIST_IP)
+            action = 'Added' if changed else 'Already whitelisted'
+        else:
+            changed = ip_whitelist_store.remove(WHITELIST_IP)
+            action = 'Removed' if changed else 'Was not whitelisted'
+        print('# {0}: {1}'.format(action, WHITELIST_IP))
+    except Exception as error:
+        print('# ERROR: Could not update IP whitelist: {0}'.format(error), file=sys.stderr)
+        sys.exit(1)
+    sys.exit(0)
 
 # Country exclusions
 def download_country_ranges():
@@ -909,6 +1087,14 @@ def extract_user_agent(line):
     fields = extract_quoted_fields(line)
     return fields[2] if len(fields) >= 3 else ''
 
+def extract_request_and_status(line):
+    """Extract the request line and HTTP status from a combined-log line."""
+    fields = extract_quoted_fields(line)
+    request = fields[0] if fields else ''
+    status_match = re.search(r'"\s+(\d{3})\s', line)
+    status = status_match.group(1) if status_match else ''
+    return request, status
+
 def threat_evidence_text(ip, line):
     """Return a short request sample suitable for detection summaries."""
     fields = extract_quoted_fields(line)
@@ -963,13 +1149,19 @@ def dach_override_match(subnet):
 
 WHITELISTED_COUNTRY_THREATS = {}
 THREAT_EVIDENCE = defaultdict(list)
+IP_LOG_SOURCES = defaultdict(set)
 
 def detect_threats(logs):
     WHITELISTED_COUNTRY_THREATS.clear()
     THREAT_EVIDENCE.clear()
     threats = defaultdict(dict)
     for line in logs:
+        source_ip_match = re.match(r'^(\d+\.\d+\.\d+\.\d+)', line)
+        if source_ip_match and source_ip_match.group(1) in WHITELISTED_IPS:
+            continue
+
         user_agent = extract_user_agent(line)
+        request, status = extract_request_and_status(line)
         line_threat = False
 
         # Skip if request is from a legitimate bot
@@ -990,8 +1182,33 @@ def detect_threats(logs):
                 if m:
                     threats[m.group(1)].setdefault('scans', {})[name] = threats[m.group(1)].get('scans', {}).get(name, 0) + 1
                     line_threat = True
-        # Bot agents (but not legitimate bots)
-        for pat in BOT_AGENTS + AI_BOT_AGENTS:
+
+        # WordPress API endpoints are legitimate for normal application traffic.
+        # Record only repeated enumeration or repeated failed XML-RPC attempts.
+        ip_match = re.search(r'^(\d+\.\d+\.\d+\.\d+)', line)
+        if ip_match:
+            ip = ip_match.group(1)
+            enumeration = (
+                re.search(r'/wp-json/wp/v2/users(?:[/?]|$)', request, re.I)
+                or re.search(r'(?:rest_route=|/rest_route/)[^ ]*?/wp/v2/users', request, re.I)
+                or re.search(r'[?&](?:author|rest_route)=', request, re.I)
+            )
+            xmlrpc_failure = (
+                re.search(r'/xmlrpc\.php', request, re.I)
+                and re.search(r'^(POST|GET)\b', request, re.I)
+                and status in ('400', '401', '403', '404', '405', '429')
+            )
+            if enumeration or xmlrpc_failure:
+                category = 'WPEnumeration' if enumeration else 'XMLRPCFailures'
+                threats[ip].setdefault('api_hits', {}).setdefault(category, 0)
+                threats[ip]['api_hits'][category] += 1
+                if threats[ip]['api_hits'][category] >= API_PATH_THRESHOLD:
+                    threats[ip].setdefault('scans', {})[category] = threats[ip]['api_hits'][category]
+                    line_threat = True
+        # Provider API clients are not suspicious solely because their UA says "bot".
+        api_client = any(re.search(pat, user_agent, re.I) for pat in AI_API_AGENTS)
+        agent_patterns = AI_BOT_AGENTS if api_client else BOT_AGENTS + AI_BOT_AGENTS
+        for pat in agent_patterns:
             if re.search(pat, user_agent, re.I):
                 m = re.search(r'(\d+\.\d+\.\d+\.\d+)', line)
                 if m:
@@ -1010,9 +1227,20 @@ def detect_threats(logs):
     # A /24 block is based on several distinct suspicious IPs, not one 404.
     suspicious = {
         ip: data for ip, data in threats.items()
-        if data.get('404', 0) >= IP_404_THRESHOLD
-        or data.get('scans')
-        or data.get('bot', 0) > 0
+        if (
+            data.get('404', 0) >= IP_404_THRESHOLD
+            or data.get('scans')
+            or data.get('bot', 0) > 0
+        ) and (
+            not IP_LOG_SOURCES
+            or (
+                LOGFILE != ERRORLOG
+                and os.path.isfile(LOGFILE)
+                and os.path.isfile(ERRORLOG)
+                and LOGFILE in IP_LOG_SOURCES.get(ip, set())
+                and ERRORLOG in IP_LOG_SOURCES.get(ip, set())
+            )
+        )
     }
     subnets = defaultdict(list)
     for ip, data in suspicious.items():
@@ -1072,8 +1300,9 @@ def threat_reason(ips):
 # Read logs
 def read_logs():
     logs = []
-    seen_lines = set()
+    line_sources = defaultdict(set)
     duplicate_count = 0
+    IP_LOG_SOURCES.clear()
     for path in [LOGFILE, ERRORLOG]:
         if not os.path.isfile(path): continue
         try:
@@ -1086,10 +1315,12 @@ def read_logs():
                     lines = f.readlines()
             for line in lines:
                 normalized = line.rstrip('\r\n')
-                if normalized in seen_lines:
+                for ip_match in re.finditer(r'(?<![\d.])(\d+\.\d+\.\d+\.\d+)(?![\d.])', normalized):
+                    IP_LOG_SOURCES[ip_match.group(1)].add(path)
+                if any(source != path for source in line_sources[normalized]):
                     duplicate_count += 1
                     continue
-                seen_lines.add(normalized)
+                line_sources[normalized].add(path)
                 logs.append(line)
         except:
             pass
@@ -1271,6 +1502,7 @@ log_event("Found {0} threat /24 ranges | Threshold: {1}+ IPs per subnet | TTL: {
 ))
 
 print('# Required distinct suspicious IPs per /24: {0}'.format(SUBNET_IP_THRESHOLD))
+print('# Required repeated API enumeration/XML-RPC failures per IP: {0}'.format(API_PATH_THRESHOLD))
 print('# Whitelist: {0}'.format(', '.join(WHITELIST_RANGES) or 'none'))
 print('# Country CIDR exclusions: {0} ({1} loaded CIDRs; {2})'.format(
     'enabled' if DACH_EXCLUDE and WHITELIST_COUNTRIES else 'disabled',
