@@ -37,6 +37,31 @@ Analyze without changing firewall rules:
 ./block3.sh
 ```
 
+Install or refresh the SQL GeoLite2 ASN database:
+
+```bash
+./block3.sh --update-geoip
+```
+
+The MMDB is downloaded atomically to `GEOIP_ASN_DB`, decoded by the script
+itself, and converted into an indexed `geoip_asn_ranges` table in the selected
+SQLite or MySQL database. The current default is
+`<ASN_CACHE directory>/GeoLite2-ASN.mmdb`. Normal scans do not parse MMDB and
+do not require `maxminddb`, pip packages, or `mmdblookup`.
+
+For a weekly refresh, schedule the command independently from log scans:
+
+```cron
+0 3 * * 0 root /path/to/block3_bot_blocker.sh --update-geoip
+```
+
+The source defaults to the supplied P3TERX mirror URL and can be replaced with
+`GEOIP_ASN_URL`. Each update replaces the complete imported range table rather
+than retaining stale ranges. ASN and organization results for encountered IPs
+are also persisted in the existing per-IP ASN cache. If the range table has not
+been installed or does not contain a match, the existing online ASN lookup is
+used as a fallback.
+
 Override downloaded country exclusions for a qualifying IP or network:
 
 ```bash
@@ -80,6 +105,9 @@ APPLY_RULES=1 sudo -A ./block3.sh
 
 `web/index.php` provides a Bootstrap 5 DHTML interface for adding, moving, and
 removing IPv4 entries in the MySQL `ip_whitelist` and `ip_blacklist` tables.
+It also shows active shared blocks, the node that detected each block, first
+and last-seen timestamps, expiry, detailed reasons, triggering request URLs,
+and the nodes that have applied each rule.
 Serve the `web` directory over HTTPS with PHP and the `mysqli` extension. The
 page refuses to start unless `BLOCK3_WEB_PASSWORD` is set.
 
@@ -93,6 +121,8 @@ MYSQL_PORT=3306
 MYSQL_USER=block3
 MYSQL_PASSWORD=database-password
 MYSQL_DATABASE=block3
+# Optional stable name shown for changes made through the web process
+BLOCK3_NODE_NAME=web-admin
 ```
 
 The interface uses HTTP Basic authentication, a per-session CSRF token,
@@ -363,6 +393,8 @@ process output for warnings.
 | `ASN_CACHE_BACKEND` | `sqlite` | ASN cache backend: `sqlite` or `mysql` |
 | `ASN_CACHE` | `/var/cache/apache-ip-scanner/asn_cache.db` | ASN SQLite cache |
 | `LOOKUP_WORKERS` | `8` | Concurrent country refresh and ASN lookup workers |
+| `GEOIP_ASN_DB` | `<ASN_CACHE directory>/GeoLite2-ASN.mmdb` | Temporary MMDB download/import path |
+| `GEOIP_ASN_URL` | P3TERX GeoLite2-ASN mirror | URL used by `--update-geoip` |
 | `MYSQL_ENABLED` | `0` | Compatibility alias that selects `mysql` if `ASN_CACHE_BACKEND` is unset |
 | `MYSQL_HOST` | `127.0.0.1` | MySQL host |
 | `MYSQL_PORT` | `3306` | MySQL port |
@@ -383,6 +415,7 @@ process output for warnings.
 | `RULE_TTL` | `604800` | Rule lifetime in seconds |
 | `CLEANUP_RULES` | `1` | Remove expired tracked rules |
 | `BLOCKER_LOG` | `/var/log/block3_bot_blocker.log` | Decision log |
+| `BLOCK3_NODE_NAME` | system hostname | Stable node name stored with shared MySQL events |
 
 Positive integer values are required for detection thresholds and the 403
 window.
@@ -408,6 +441,14 @@ The SQLite `ip_whitelist` and `ip_blacklist` tables are created in
 List management commands and the DHTML interface use the configured backend.
 The CLI commands can run without starting a log scan.
 
+In MySQL mode, each live Block3 run loads active `blocked_rules` and applies
+missing rules locally, so an attack detected on one node is blocked by every
+node on its next run. Set the stable `BLOCK3_NODE_NAME` on each host to identify
+the attacked node in the database and web view. It defaults to the system
+hostname. Per-node applications are recorded in `blocked_rule_nodes`, allowing
+the web interface to show synchronization status and each node to expire its
+own local copy independently.
+
 Configure it with separate connection variables:
 
 ```bash
@@ -417,6 +458,7 @@ MYSQL_PORT=3306 \
 MYSQL_USER=block3 \
 MYSQL_PASSWORD='secret' \
 MYSQL_DATABASE=block3 \
+BLOCK3_NODE_NAME='node-a' \
 ./block3_bot_blocker.sh
 ```
 
@@ -447,8 +489,21 @@ CREATE TABLE blocked_rules (
   expires_at DOUBLE NOT NULL,
   asn VARCHAR(64),
   rule_comment VARCHAR(255),
+  source_node VARCHAR(255) NOT NULL,
+  last_seen_at DOUBLE NOT NULL,
+  block_reason TEXT,
+  trigger_urls TEXT,
   PRIMARY KEY (subnet),
   INDEX idx_blocked_rules_exp (expires_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE blocked_rule_nodes (
+  subnet VARCHAR(18) NOT NULL,
+  node_name VARCHAR(255) NOT NULL,
+  applied_at DOUBLE NOT NULL,
+  PRIMARY KEY (subnet, node_name),
+  INDEX idx_blocked_rule_nodes_node (node_name),
+  INDEX idx_blocked_rule_nodes_subnet (subnet)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 ```
 
@@ -456,7 +511,7 @@ For a dedicated application user:
 
 ```sql
 CREATE USER 'block3'@'localhost' IDENTIFIED BY 'replace-with-a-strong-password';
-GRANT SELECT, INSERT, UPDATE, DELETE, CREATE
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER
   ON block3.* TO 'block3'@'localhost';
 FLUSH PRIVILEGES;
 ```
@@ -464,11 +519,13 @@ FLUSH PRIVILEGES;
 The grant target must match the MySQL host from which the script connects
 instead of `localhost` when necessary. The script uses `INSERT ... ON DUPLICATE
 KEY UPDATE`, so `INSERT`, `UPDATE`, `SELECT`, `DELETE`, and `CREATE` are required
-for the automatic table-creation path.
+for the automatic table-creation path. `ALTER` is required for in-place schema
+migration of existing installations.
 
 MySQL mode fails explicitly at startup when PyMySQL, required settings, the
 database, or table permissions are unavailable. It does not silently fall back
-to SQLite.
+to SQLite. Existing `blocked_rules`, `ip_whitelist`, and `ip_blacklist` tables
+are migrated in place to add node and attack-detail columns.
 
 `WHITELIST_COUNTRIES` is optional. Leaving it unset uses the default list.
 Setting it to an empty value disables country CIDR downloads and exclusions

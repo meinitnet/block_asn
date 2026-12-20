@@ -57,6 +57,12 @@ function database(): mysqli
     return $connection;
 }
 
+function node_name(): string
+{
+    $node = trim(env('BLOCK3_NODE_NAME', (string) gethostname()));
+    return substr($node, 0, 255);
+}
+
 function valid_list(string $list): bool
 {
     return isset(TABLES[$list]);
@@ -73,12 +79,15 @@ function csrf_token(): string
 function load_entries(mysqli $connection, string $list): array
 {
     $table = TABLES[$list];
-    $result = $connection->query("SELECT ip, added_at FROM {$table} ORDER BY added_at DESC, ip");
+    $result = $connection->query(
+        "SELECT ip, added_at, added_by FROM {$table} ORDER BY added_at DESC, ip"
+    );
     $entries = [];
     while ($row = $result->fetch_assoc()) {
         $entries[] = [
             'ip' => $row['ip'],
             'added_at' => (float) $row['added_at'],
+            'added_by' => $row['added_by'],
         ];
     }
     return $entries;
@@ -99,9 +108,12 @@ function mutate_entry(mysqli $connection, string $action, string $list, string $
             $delete->bind_param('s', $ip);
             $delete->execute();
 
-            $insert = $connection->prepare("INSERT IGNORE INTO {$table} (ip, added_at) VALUES (?, ?)");
+            $insert = $connection->prepare(
+                "INSERT IGNORE INTO {$table} (ip, added_at, added_by) VALUES (?, ?, ?)"
+            );
             $addedAt = microtime(true);
-            $insert->bind_param('sd', $ip, $addedAt);
+            $node = node_name();
+            $insert->bind_param('sds', $ip, $addedAt, $node);
             $insert->execute();
             $changed = $connection->affected_rows > 0;
         } elseif ($action === 'remove') {
@@ -118,6 +130,66 @@ function mutate_entry(mysqli $connection, string $action, string $list, string $
         $connection->rollback();
         throw $error;
     }
+}
+
+function load_blocked_rules(mysqli $connection): array
+{
+    $result = $connection->query(
+        "SELECT b.subnet, b.created_at, b.last_seen_at, b.expires_at, " .
+        "b.asn, b.rule_comment, b.source_node, " .
+        "b.block_reason, b.trigger_urls, " .
+        "COALESCE(GROUP_CONCAT(DISTINCT n.node_name ORDER BY n.node_name " .
+        "SEPARATOR ','), '') AS applied_nodes " .
+        "FROM blocked_rules b " .
+        "LEFT JOIN blocked_rule_nodes n ON n.subnet = b.subnet " .
+        "WHERE b.expires_at >= UNIX_TIMESTAMP() " .
+        "GROUP BY b.subnet, b.created_at, b.last_seen_at, b.expires_at, " .
+        "b.asn, b.rule_comment, b.source_node " .
+        ", b.block_reason, b.trigger_urls " .
+        "ORDER BY b.last_seen_at DESC, b.subnet"
+    );
+    $rules = [];
+    while ($row = $result->fetch_assoc()) {
+        $rules[] = [
+            'subnet' => $row['subnet'],
+            'created_at' => (float) $row['created_at'],
+            'last_seen_at' => (float) $row['last_seen_at'],
+            'expires_at' => (float) $row['expires_at'],
+            'asn' => $row['asn'],
+            'comment' => $row['rule_comment'],
+            'source_node' => $row['source_node'],
+            'block_reason' => $row['block_reason'],
+            'trigger_urls' => json_decode($row['trigger_urls'] ?? '[]', true) ?: [],
+            'applied_nodes' => $row['applied_nodes'] === ''
+                ? []
+                : explode(',', $row['applied_nodes']),
+        ];
+    }
+    return $rules;
+}
+
+function ensure_column(
+    mysqli $connection,
+    string $table,
+    string $column,
+    string $definition
+): bool {
+    $statement = $connection->prepare(
+        "SELECT COUNT(*) FROM information_schema.COLUMNS " .
+        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?"
+    );
+    $statement->bind_param('ss', $table, $column);
+    $statement->execute();
+    $statement->bind_result($count);
+    $statement->fetch();
+    $statement->close();
+    if ((int) $count === 0) {
+        $connection->query(
+            "ALTER TABLE {$table} ADD COLUMN {$column} {$definition}"
+        );
+        return true;
+    }
+    return false;
 }
 
 require_auth();
@@ -140,10 +212,47 @@ try {
         $connection->query(
             "CREATE TABLE IF NOT EXISTS {$table} (" .
             'ip VARCHAR(45) NOT NULL PRIMARY KEY, ' .
-            'added_at DOUBLE NOT NULL' .
+            'added_at DOUBLE NOT NULL, ' .
+            "added_by VARCHAR(255) NOT NULL DEFAULT 'unknown'" .
             ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4'
         );
+        ensure_column($connection, $table, 'added_by', "VARCHAR(255) NOT NULL DEFAULT 'unknown'");
     }
+    $connection->query(
+        'CREATE TABLE IF NOT EXISTS blocked_rules (' .
+        'subnet VARCHAR(18) NOT NULL PRIMARY KEY, ' .
+        'created_at DOUBLE NOT NULL, ' .
+        'expires_at DOUBLE NOT NULL, ' .
+        'asn VARCHAR(64), ' .
+        'rule_comment VARCHAR(255), ' .
+        "source_node VARCHAR(255) NOT NULL DEFAULT 'unknown', " .
+        'last_seen_at DOUBLE NOT NULL, ' .
+        'block_reason TEXT, ' .
+        'trigger_urls TEXT' .
+        ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4'
+    );
+    ensure_column(
+        $connection, 'blocked_rules', 'source_node',
+        "VARCHAR(255) NOT NULL DEFAULT 'unknown'"
+    );
+    if (ensure_column($connection, 'blocked_rules', 'last_seen_at', 'DOUBLE NULL')) {
+        $connection->query(
+            'UPDATE blocked_rules SET last_seen_at = created_at WHERE last_seen_at IS NULL'
+        );
+        $connection->query(
+            'ALTER TABLE blocked_rules MODIFY last_seen_at DOUBLE NOT NULL'
+        );
+    }
+    ensure_column($connection, 'blocked_rules', 'block_reason', 'TEXT NULL');
+    ensure_column($connection, 'blocked_rules', 'trigger_urls', 'TEXT NULL');
+    $connection->query(
+        'CREATE TABLE IF NOT EXISTS blocked_rule_nodes (' .
+        'subnet VARCHAR(18) NOT NULL, ' .
+        'node_name VARCHAR(255) NOT NULL, ' .
+        'applied_at DOUBLE NOT NULL, ' .
+        'PRIMARY KEY (subnet, node_name)' .
+        ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4'
+    );
 
     if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $input = json_decode(file_get_contents('php://input'), true);
@@ -167,6 +276,7 @@ try {
                 'whitelist' => load_entries($connection, 'whitelist'),
                 'blacklist' => load_entries($connection, 'blacklist'),
             ],
+            'blocked_rules' => load_blocked_rules($connection),
         ]);
     }
 
@@ -177,6 +287,7 @@ try {
                 'whitelist' => load_entries($connection, 'whitelist'),
                 'blacklist' => load_entries($connection, 'blacklist'),
             ],
+            'blocked_rules' => load_blocked_rules($connection),
         ]);
     }
 } catch (InvalidArgumentException $error) {
@@ -199,6 +310,7 @@ $token = htmlspecialchars(csrf_token(), ENT_QUOTES, 'UTF-8');
         body { min-height: 100vh; background: #f5f7f8; }
         .brand-bar { border-bottom: 4px solid var(--bs-success); }
         .ip { min-width: 0; overflow-wrap: anywhere; font-family: var(--bs-font-monospace); }
+        .entry-meta { overflow-wrap: anywhere; }
         .notice { min-height: 58px; }
     </style>
 </head>
@@ -257,6 +369,18 @@ $token = htmlspecialchars(csrf_token(), ENT_QUOTES, 'UTF-8');
                 <ul class="list-group list-group-flush" id="blacklist"></ul>
             </section>
         </div>
+        <div class="col-12">
+            <section class="card border-0 border-top border-primary border-4 shadow-sm">
+                <div class="card-header bg-white d-flex justify-content-between align-items-center py-3">
+                    <div>
+                        <h2 class="h5 mb-0">Active shared firewall blocks</h2>
+                        <span class="small text-body-secondary">Detected on one node and synchronized to every live Block3 node</span>
+                    </div>
+                    <span class="badge rounded-pill text-bg-primary" id="blocked-rules-count">0</span>
+                </div>
+                <ul class="list-group list-group-flush" id="blocked-rules"></ul>
+            </section>
+        </div>
     </div>
 </main>
 <script>
@@ -273,6 +397,13 @@ $token = htmlspecialchars(csrf_token(), ENT_QUOTES, 'UTF-8');
         notice.classList.toggle('alert-info', !error);
     }
 
+    function formatTimestamp(value) {
+        if (!value) {
+            return 'Unknown';
+        }
+        return new Date(Number(value) * 1000).toLocaleString();
+    }
+
     function render(list, entries) {
         const target = document.getElementById(list);
         const count = document.getElementById(list + '-count');
@@ -287,23 +418,94 @@ $token = htmlspecialchars(csrf_token(), ENT_QUOTES, 'UTF-8');
         }
         entries.forEach((entry) => {
             const row = document.createElement('li');
-            const value = document.createElement('span');
+            const value = document.createElement('div');
+            const meta = document.createElement('div');
             const remove = document.createElement('button');
             row.className = 'list-group-item d-flex align-items-center justify-content-between gap-3';
-            value.className = 'ip';
+            value.className = 'min-w-0';
+            value.classList.add('ip');
             value.textContent = entry.ip;
+            meta.className = 'entry-meta small text-body-secondary mt-1';
+            meta.textContent = 'Added ' + formatTimestamp(entry.added_at) +
+                ' by ' + (entry.added_by || 'unknown');
             remove.className = 'btn btn-sm btn-outline-danger';
             remove.type = 'button';
             remove.textContent = 'Remove';
             remove.addEventListener('click', () => mutate('remove', list, entry.ip));
-            row.append(value, remove);
+            const details = document.createElement('div');
+            details.className = 'min-w-0';
+            details.append(value, meta);
+            row.append(details, remove);
             target.appendChild(row);
         });
     }
 
-    function renderAll(entries) {
+    function renderBlockedRules(entries) {
+        const target = document.getElementById('blocked-rules');
+        const count = document.getElementById('blocked-rules-count');
+        target.replaceChildren();
+        count.textContent = String(entries.length);
+        if (!entries.length) {
+            const empty = document.createElement('li');
+            empty.className = 'list-group-item py-3 text-body-secondary';
+            empty.textContent = 'No active shared blocks.';
+            target.appendChild(empty);
+            return;
+        }
+        entries.forEach((entry) => {
+            const row = document.createElement('li');
+            const subnet = document.createElement('div');
+            const detail = document.createElement('div');
+            const applied = document.createElement('div');
+            row.className = 'list-group-item py-3';
+            subnet.className = 'ip fw-semibold';
+            subnet.textContent = entry.subnet;
+            detail.className = 'entry-meta small text-body-secondary mt-1';
+            detail.textContent = 'Detected by ' + (entry.source_node || 'unknown') +
+                ' · First detected ' + formatTimestamp(entry.created_at) +
+                ' · Last seen ' + formatTimestamp(entry.last_seen_at) +
+                ' · Expires ' + formatTimestamp(entry.expires_at) +
+                (entry.asn ? ' · ASN ' + entry.asn : '');
+            applied.className = 'entry-meta small text-body-secondary mt-1';
+            applied.textContent = 'Applied on: ' +
+                ((entry.applied_nodes || []).join(', ') || 'waiting for node sync');
+            row.append(subnet, detail);
+            if (entry.comment) {
+                const comment = document.createElement('div');
+                comment.className = 'entry-meta small mt-1';
+                comment.textContent = entry.comment;
+                row.appendChild(comment);
+            }
+            if (entry.block_reason) {
+                const reason = document.createElement('div');
+                reason.className = 'entry-meta mt-2';
+                reason.textContent = 'Reason: ' + entry.block_reason;
+                row.appendChild(reason);
+            }
+            if (entry.trigger_urls && entry.trigger_urls.length) {
+                const urlsLabel = document.createElement('div');
+                urlsLabel.className = 'small fw-semibold mt-2';
+                urlsLabel.textContent = 'Triggering URLs';
+                row.appendChild(urlsLabel);
+                const urls = document.createElement('ul');
+                urls.className = 'small mb-0 mt-1';
+                entry.trigger_urls.forEach((url) => {
+                    const item = document.createElement('li');
+                    item.className = 'entry-meta';
+                    item.textContent = url;
+                    urls.appendChild(item);
+                });
+                row.appendChild(urls);
+            }
+            row.appendChild(applied);
+            target.appendChild(row);
+        });
+    }
+
+    function renderAll(entries, blockedRules) {
         render('whitelist', entries.whitelist || []);
         render('blacklist', entries.blacklist || []);
+        renderBlockedRules(blockedRules || []);
     }
 
     async function request(payload) {
@@ -317,7 +519,7 @@ $token = htmlspecialchars(csrf_token(), ENT_QUOTES, 'UTF-8');
         if (!response.ok || !data.ok) {
             throw new Error(data.error || 'Request failed.');
         }
-        renderAll(data.entries);
+        renderAll(data.entries, data.blocked_rules);
         return data;
     }
 
