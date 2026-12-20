@@ -6,7 +6,7 @@ dedicated chain. Dry-run mode is the default.
 
 ## TL;DR
 
-A `/24` is reported or blocked only when:
+Ordinary scan activity is reported or blocked only when:
 
 1. At least `SUBNET_IP_THRESHOLD` distinct IPs in that `/24` are suspicious
    (default: `3`).
@@ -19,8 +19,13 @@ A `/24` is reported or blocked only when:
 4. The subnet is not covered by `WHITELIST_RANGES` or the enabled country ranges.
 5. The matching log line does not match a legitimate-bot pattern.
 
+Two severe single-source signals bypass the distinct-`/24` requirement and block
+the exact `/32`: at least `IP_403_THRESHOLD` timestamped 403 responses within
+the sliding `IP_403_WINDOW`, or a ModSecurity access denial from that IP.
+
 In live mode, rules expire after `RULE_TTL` seconds (default: seven days) and
-expired rules are removed on later runs.
+expired rules are removed on later runs. If a tracked firewall rule is already
+absent, its stale expiration record is still deleted.
 
 ## Quick Start
 
@@ -109,6 +114,20 @@ IPTABLES_CHAIN=MY_BOT_CHAIN APPLY_RULES=1 \
 An IPv4 address is suspicious when its matching log lines contain at least
 `IP_404_THRESHOLD` responses with the text form ` 404 `.
 
+### 403 bursts
+
+An exact IPv4 address is blocked when at least `IP_403_THRESHOLD` timestamped
+403 access-log responses occur within any `IP_403_WINDOW` seconds (defaults:
+10 responses in 60 seconds). This uses a sliding window and ignores 403 lines
+that do not contain an Apache combined-log timestamp.
+
+### ModSecurity denials
+
+An exact IPv4 address is blocked for a ModSecurity access/request denial.
+Apache error-log forms containing `[client IP]` or `[client IP:port]` are
+recognized. This decision does not require additional suspicious addresses in
+the same `/24`.
+
 ### Dangerous paths
 
 The scanner checks requests for these patterns:
@@ -162,9 +181,13 @@ harmful regardless of the User-Agent.
 
 ## `/24` Blocking Decision
 
-Suspicious individual addresses are grouped by their first three IPv4 octets.
+Ordinary suspicious individual addresses are grouped by their first three IPv4 octets.
 A group is retained only when its distinct-IP count meets
 `SUBNET_IP_THRESHOLD`. The resulting source is `<first-three-octets>.0/24`.
+
+Repeated 403 responses within the configured window and ModSecurity denials
+produce exact `<IP>/32` sources instead. These signals do not need additional
+addresses in the same subnet.
 
 Subnets matching `WHITELIST_RANGES` are never proposed for blocking.
 Subnets matching `WHITELIST_COUNTRIES` CIDR zones are also excluded when
@@ -269,10 +292,11 @@ With `ASN_CACHE_BACKEND=mysql`, both ASN data and rule metadata are stored in
 MySQL. No SQLite cache or rules file is created or opened. The MySQL tables are
 `asn_cache` and `blocked_rules`.
 
-The rule table stores the subnet, creation and expiry timestamps, ASN, and
-generated comment. Cleanup queries expired entries, attempts to delete each
-matching firewall rule, and removes tracker entries only after successful
-deletion.
+The rule table stores the source (`/24` or `/32`), creation and expiry
+timestamps, ASN, and generated comment. Cleanup queries expired entries and
+removes stale tracker rows even when the matching firewall rule is already
+absent. If an expected rule is still present, its tracker row is removed only
+after successful firewall deletion.
 
 Examples:
 
@@ -343,6 +367,8 @@ process output for warnings.
 | `MYSQL_DATABASE` | empty | MySQL database; required when MySQL is enabled |
 | `SUBNET_IP_THRESHOLD` | `3` | Distinct suspicious IPs required per `/24` |
 | `IP_404_THRESHOLD` | `10` | 404 responses required to classify one IP |
+| `IP_403_THRESHOLD` | `10` | 403 responses required within one burst |
+| `IP_403_WINDOW` | `60` | Sliding 403 burst window in seconds |
 | `API_PATH_THRESHOLD` | `10` | Repeated WordPress API enumeration or failed XML-RPC requests required |
 | `WHITELIST_RANGES` | `212.77.224.0/19` | Comma-separated never-block CIDRs |
 | `WHITELIST_COUNTRIES` | `DE,AT,CH,NL,BE,LU,FR,IT,ES,PL,DK,SE,NO,FI,GB,IE` | Optional comma-separated country CIDR zones excluded from blocking; set it to an empty value for none |
@@ -354,7 +380,8 @@ process output for warnings.
 | `CLEANUP_RULES` | `1` | Remove expired tracked rules |
 | `BLOCKER_LOG` | `/var/log/block3_bot_blocker.log` | Decision log |
 
-Positive integer values are required for the two detection thresholds.
+Positive integer values are required for detection thresholds and the 403
+window.
 Identical lines present in both `LOGFILE` and `ERRORLOG` are counted once; the
 run reports how many duplicates were ignored.
 

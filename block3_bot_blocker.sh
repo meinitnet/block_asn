@@ -21,6 +21,8 @@
 #   ASN_CACHE          SQLite cache path (default: /var/cache/apache-ip-scanner/asn_cache.db)
 #   SUBNET_IP_THRESHOLD  Distinct suspicious IPs in a /24 required (default: 3)
 #   IP_404_THRESHOLD   404s from one IP required for it to be suspicious (default: 10)
+#   IP_403_THRESHOLD   403s from one IP within IP_403_WINDOW required (default: 10)
+#   IP_403_WINDOW      Sliding window for 403 burst detection in seconds (default: 60)
 #   API_PATH_THRESHOLD Repeated WordPress API enumeration/XML-RPC failures required (default: 10)
 #   WHITELIST_RANGES   Comma-separated CIDRs never to block (default: 212.77.224.0/19)
 #   WHITELIST_COUNTRIES Optional comma-separated country codes excluded from blocking.
@@ -43,7 +45,7 @@
 # Block reason / iptables comment schema:
 #   AS<asn>|<description>|Bot:<reason>[+<reason>]|IPs:<distinct-ip-count>|C:<country>
 #   Manual blacklist rule comment: Block3:ManualBlacklist
-#   Reasons: 404 | scans(<path-category>,...) | bot
+#   Reasons: 403 | 404 | modsec | scans(<path-category>,...) | bot
 #   At most the first two reason types are recorded.
 #   Example: Bot:404+scans(Env,Git)|IPs:3|AS15169|C:US|Company
 #   Comments replace apostrophes and are truncated to 70 characters.
@@ -76,6 +78,8 @@ Environment:
     ASN_CACHE=PATH                      SQLite database path
     SUBNET_IP_THRESHOLD=COUNT           Suspicious IPs required per /24 (default: 3)
     IP_404_THRESHOLD=COUNT              404s required per IP (default: 10)
+    IP_403_THRESHOLD=COUNT              403s required in one burst (default: 10)
+    IP_403_WINDOW=SECONDS               Sliding 403 burst window (default: 60)
     API_PATH_THRESHOLD=COUNT            Repeated API abuse hits required (default: 10)
     WHITELIST_RANGES=CIDRS              CIDRs that are never blocked
     WHITELIST_COUNTRIES=CODES           Countries excluded from blocking
@@ -108,6 +112,8 @@ export ASN_CACHE_BACKEND="${ASN_CACHE_BACKEND:-sqlite}"
 export ASN_CACHE="${ASN_CACHE:-/var/cache/apache-ip-scanner/asn_cache.db}"
 export SUBNET_IP_THRESHOLD="${SUBNET_IP_THRESHOLD:-3}"
 export IP_404_THRESHOLD="${IP_404_THRESHOLD:-10}"
+export IP_403_THRESHOLD="${IP_403_THRESHOLD:-10}"
+export IP_403_WINDOW="${IP_403_WINDOW:-60}"
 export API_PATH_THRESHOLD="${API_PATH_THRESHOLD:-10}"
 export WHITELIST_RANGES="${WHITELIST_RANGES:-212.77.224.0/19}"
 export WHITELIST_COUNTRIES="${WHITELIST_COUNTRIES-DE,AT,CH,NL,BE,LU,FR,IT,ES,PL,DK,SE,NO,FI,GB,IE}"
@@ -127,7 +133,7 @@ export MYSQL_DATABASE="${MYSQL_DATABASE:-}"
 export DRY_RUN=$([ "$APPLY_RULES" = "1" ] && echo "0" || echo "1")
 
 # Validate numeric thresholds
-if ! [[ "$SUBNET_IP_THRESHOLD" =~ ^[1-9][0-9]*$ ]] || ! [[ "$IP_404_THRESHOLD" =~ ^[1-9][0-9]*$ ]] || ! [[ "$API_PATH_THRESHOLD" =~ ^[1-9][0-9]*$ ]]; then
+if ! [[ "$SUBNET_IP_THRESHOLD" =~ ^[1-9][0-9]*$ ]] || ! [[ "$IP_404_THRESHOLD" =~ ^[1-9][0-9]*$ ]] || ! [[ "$IP_403_THRESHOLD" =~ ^[1-9][0-9]*$ ]] || ! [[ "$IP_403_WINDOW" =~ ^[1-9][0-9]*$ ]] || ! [[ "$API_PATH_THRESHOLD" =~ ^[1-9][0-9]*$ ]]; then
     echo "# ERROR: thresholds must be positive integers" >&2
     exit 1
 fi
@@ -186,7 +192,7 @@ fi
 {
     echo "# [$(date '+%Y-%m-%d %H:%M:%S')] Block3 Bot Blocker started"
     echo "# Chain: $IPTABLES_CHAIN | Mode: $([ "$APPLY_RULES" = "1" ] && echo "LIVE" || echo "DRY-RUN")"
-    echo "# Thresholds: 404s=$IP_404_THRESHOLD, API paths=$API_PATH_THRESHOLD, IPs/subnet=$SUBNET_IP_THRESHOLD"
+    echo "# Thresholds: 403s=$IP_403_THRESHOLD/${IP_403_WINDOW}s, 404s=$IP_404_THRESHOLD, API paths=$API_PATH_THRESHOLD, IPs/subnet=$SUBNET_IP_THRESHOLD"
     echo "# ---"
 } >> "$BLOCKER_LOG" 2>/dev/null || {
     echo "# WARNING: Cannot write to $BLOCKER_LOG, using temp location"
@@ -195,7 +201,7 @@ fi
     {
         echo "# [$(date '+%Y-%m-%d %H:%M:%S')] Block3 Bot Blocker started (fallback log)"
         echo "# Chain: $IPTABLES_CHAIN | Mode: $([ "$APPLY_RULES" = "1" ] && echo "LIVE" || echo "DRY-RUN")"
-        echo "# Thresholds: 404s=$IP_404_THRESHOLD, API paths=$API_PATH_THRESHOLD, IPs/subnet=$SUBNET_IP_THRESHOLD"
+        echo "# Thresholds: 403s=$IP_403_THRESHOLD/${IP_403_WINDOW}s, 404s=$IP_404_THRESHOLD, API paths=$API_PATH_THRESHOLD, IPs/subnet=$SUBNET_IP_THRESHOLD"
         echo "# Original log path: /var/log/block3_bot_blocker.log"
         echo "# ---"
     } >> "$BLOCKER_LOG"
@@ -204,7 +210,7 @@ fi
 # Embedded Python script
 python3 - "$@" << 'PYTHON_SCRIPT'
 from __future__ import print_function
-import os, re, sys, json, time, shlex, subprocess
+import os, re, sys, json, time, calendar, shlex, subprocess
 import ipaddress
 from datetime import datetime, timedelta
 from collections import defaultdict
@@ -223,6 +229,8 @@ LOG_LINES = int(os.environ.get("LOG_LINES", "1000"))
 ASN_CACHE = os.environ.get("ASN_CACHE", "/var/cache/apache-ip-scanner/asn_cache.db")
 SUBNET_IP_THRESHOLD = int(os.environ.get("SUBNET_IP_THRESHOLD", "3"))
 IP_404_THRESHOLD = int(os.environ.get("IP_404_THRESHOLD", "10"))
+IP_403_THRESHOLD = int(os.environ.get("IP_403_THRESHOLD", "10"))
+IP_403_WINDOW = int(os.environ.get("IP_403_WINDOW", "60"))
 API_PATH_THRESHOLD = int(os.environ.get("API_PATH_THRESHOLD", "10"))
 WHITELIST_RANGES = [
     item.strip() for item in os.environ.get("WHITELIST_RANGES", "").split(',')
@@ -422,7 +430,12 @@ class RuleTracker:
             conn.execute('DELETE FROM blocked_rules WHERE subnet = ?', (subnet,))
             conn.commit()
             conn.close()
-        except: pass
+            return True
+        except Exception as error:
+            print('# WARNING: Could not remove rule tracking for {0}: {1}'.format(
+                subnet, error
+            ), file=sys.stderr)
+            return False
     
     def get_rule_age(self, subnet):
         """Get age of a rule in seconds."""
@@ -733,10 +746,12 @@ class MySQLRuleTracker:
                 conn.commit()
             finally:
                 conn.close()
+            return True
         except Exception as error:
             print('# WARNING: Could not remove MySQL rule tracking {0}: {1}'.format(
                 subnet, error
             ), file=sys.stderr)
+            return False
 
 class IPAddressStore:
     """Persist exact IPv4 allow/deny entries in the selected database."""
@@ -1099,10 +1114,29 @@ def cleanup_expired_rules(chain, tracker, rule_ttl):
     
     removed_count = 0
     for subnet in expired:
-        if delete_rule(chain, subnet):
-            tracker.remove_rule(subnet)
-            removed_count += 1
-            print('# Removed expired rule: {0}'.format(subnet))
+        sources = get_drop_sources(chain)
+        if sources is None:
+            print('# WARNING: Could not inspect expired rule: {0}'.format(
+                subnet
+            ), file=sys.stderr)
+            continue
+        source = str(ipaddress.ip_network(
+            subnet if '/' in subnet else subnet + '/32', strict=False
+        ))
+        if source not in sources:
+            if tracker.remove_rule(subnet):
+                print('# Removed stale expiration entry: {0}'.format(subnet))
+            else:
+                print('# WARNING: Could not remove stale expiration entry: {0}'.format(
+                    subnet
+                ), file=sys.stderr)
+        elif delete_rule(chain, subnet):
+            if tracker.remove_rule(subnet):
+                removed_count += 1
+                print('# Removed expired rule: {0}'.format(subnet))
+            else:
+                print('# WARNING: Removed firewall rule but could not remove '
+                      'expiration entry: {0}'.format(subnet), file=sys.stderr)
         else:
             print('# WARNING: Could not remove expired rule: {0}'.format(subnet), file=sys.stderr)
     
@@ -1126,6 +1160,59 @@ def extract_request_and_status(line):
     status_match = re.search(r'"\s+(\d{3})\s', line)
     status = status_match.group(1) if status_match else ''
     return request, status
+
+def extract_source_ip(line):
+    """Extract a source IPv4 from access or Apache error-log formats."""
+    leading = re.match(r'^(\d+\.\d+\.\d+\.\d+)', line)
+    if leading:
+        return leading.group(1)
+    client = re.search(
+        r'\[(?:client|remote)\s+(\d+\.\d+\.\d+\.\d+)(?::\d+)?\]',
+        line,
+        re.I
+    )
+    return client.group(1) if client else None
+
+def parse_log_timestamp(line):
+    """Parse an Apache combined-log timestamp into epoch seconds."""
+    match = re.search(r'\[(\d{2}/[A-Za-z]{3}/\d{4}):'
+                      r'(\d{2}:\d{2}:\d{2}) ([+-])(\d{2})(\d{2})\]', line)
+    if not match:
+        return None
+    try:
+        value = datetime.strptime(
+            match.group(1) + ' ' + match.group(2),
+            '%d/%b/%Y %H:%M:%S'
+        )
+        offset = int(match.group(4)) * 3600 + int(match.group(5)) * 60
+        if match.group(3) == '+':
+            offset = -offset
+        return calendar.timegm(value.timetuple()) + offset
+    except ValueError:
+        return None
+
+def is_modsecurity_deny(line):
+    """Return whether a log line records a ModSecurity rejection."""
+    return bool(
+        re.search(r'mod[\s_-]*security', line, re.I)
+        and re.search(
+            r'access denied|request denied|(?:action|intervention).*?deny|'
+            r'blocked by modsecurity|(?:^|\W)deny(?:ing)?(?:\W|$)',
+            line,
+            re.I
+        )
+    )
+
+def has_burst(timestamps, threshold, window):
+    """Return whether a sliding time window contains enough events."""
+    ordered = sorted(timestamps)
+    start = 0
+    for end, current in enumerate(ordered):
+        while current - ordered[start] > window:
+            start += 1
+        if end - start + 1 >= threshold:
+            return True
+    return False
 
 def threat_evidence_text(ip, line):
     """Return a short request sample suitable for detection summaries."""
@@ -1188,8 +1275,8 @@ def detect_threats(logs):
     THREAT_EVIDENCE.clear()
     threats = defaultdict(dict)
     for line in logs:
-        source_ip_match = re.match(r'^(\d+\.\d+\.\d+\.\d+)', line)
-        if source_ip_match and source_ip_match.group(1) in WHITELISTED_IPS:
+        source_ip = extract_source_ip(line)
+        if source_ip in WHITELISTED_IPS:
             continue
 
         user_agent = extract_user_agent(line)
@@ -1200,26 +1287,35 @@ def detect_threats(logs):
         if is_legitimate_bot(user_agent):
             continue
         
-        # 404 hammering
-        if ' 404 ' in line:
-            m = re.search(r'(\d+\.\d+\.\d+\.\d+)', line)
-            if m:
-                threats[m.group(1)].setdefault('404', 0)
-                threats[m.group(1)]['404'] += 1
+        if source_ip:
+            # 404 hammering
+            if ' 404 ' in line:
+                threats[source_ip].setdefault('404', 0)
+                threats[source_ip]['404'] += 1
+                line_threat = True
+            # 403 bursts are evaluated against timestamps after all logs are read.
+            if status == '403':
+                timestamp = parse_log_timestamp(line)
+                if timestamp is not None:
+                    threats[source_ip].setdefault('403_times', []).append(timestamp)
+                    threats[source_ip].setdefault('403', 0)
+                    threats[source_ip]['403'] += 1
+                    line_threat = True
+            if is_modsecurity_deny(line):
+                threats[source_ip].setdefault('modsec', 0)
+                threats[source_ip]['modsec'] += 1
                 line_threat = True
         # Dangerous scans
-        for pat, name in DANGEROUS_SCANS:
-            if re.search(pat, line, re.I):
-                m = re.search(r'(\d+\.\d+\.\d+\.\d+)', line)
-                if m:
-                    threats[m.group(1)].setdefault('scans', {})[name] = threats[m.group(1)].get('scans', {}).get(name, 0) + 1
+        if source_ip:
+            for pat, name in DANGEROUS_SCANS:
+                if re.search(pat, line, re.I):
+                    threats[source_ip].setdefault('scans', {})[name] = threats[source_ip].get('scans', {}).get(name, 0) + 1
                     line_threat = True
 
         # WordPress API endpoints are legitimate for normal application traffic.
         # Record only repeated enumeration or repeated failed XML-RPC attempts.
-        ip_match = re.search(r'^(\d+\.\d+\.\d+\.\d+)', line)
-        if ip_match:
-            ip = ip_match.group(1)
+        if source_ip:
+            ip = source_ip
             enumeration = (
                 re.search(r'/wp-json/wp/v2/users(?:[/?]|$)', request, re.I)
                 or re.search(r'(?:rest_route=|/rest_route/)[^ ]*?/wp/v2/users', request, re.I)
@@ -1241,21 +1337,19 @@ def detect_threats(logs):
         api_client = any(re.search(pat, user_agent, re.I) for pat in AI_API_AGENTS)
         agent_patterns = AI_BOT_AGENTS if api_client else BOT_AGENTS + AI_BOT_AGENTS
         for pat in agent_patterns:
-            if re.search(pat, user_agent, re.I):
-                m = re.search(r'(\d+\.\d+\.\d+\.\d+)', line)
-                if m:
-                    threats[m.group(1)].setdefault('bot', 0)
-                    threats[m.group(1)]['bot'] += 1
-                    line_threat = True
+            if source_ip and re.search(pat, user_agent, re.I):
+                threats[source_ip].setdefault('bot', 0)
+                threats[source_ip]['bot'] += 1
+                line_threat = True
 
-        ip_match = re.search(r'^(\d+\.\d+\.\d+\.\d+)', line)
-        if line_threat and ip_match:
-            ip = ip_match.group(1)
+        if line_threat and source_ip:
+            ip = source_ip
             if len(THREAT_EVIDENCE[ip]) < 3:
                 sample = threat_evidence_text(ip, line)
                 if sample not in THREAT_EVIDENCE[ip]:
                     THREAT_EVIDENCE[ip].append(sample)
     
+    direct = {}
     # A /24 block is based on several distinct suspicious IPs, not one 404.
     suspicious = {
         ip: data for ip, data in threats.items()
@@ -1274,11 +1368,30 @@ def detect_threats(logs):
             )
         )
     }
+    for ip, data in threats.items():
+        direct_403 = has_burst(
+            data.get('403_times', []), IP_403_THRESHOLD, IP_403_WINDOW
+        )
+        if direct_403 or data.get('modsec', 0) > 0:
+            direct[ip] = data
     subnets = defaultdict(list)
     for ip, data in suspicious.items():
         subnet = '.'.join(ip.split('.')[:3]) + '.0/24'
         subnets[subnet].append((ip, data))
     blockable = {}
+    for ip, data in direct.items():
+        source = ip + '/32'
+        match = whitelist_match(source)
+        if match and match[0] == 'country':
+            if dach_override_match(source):
+                blockable[source] = [(ip, data)]
+            else:
+                WHITELISTED_COUNTRY_THREATS[source] = {
+                    'country': match[1],
+                    'ips': [(ip, data)]
+                }
+        elif not match:
+            blockable[source] = [(ip, data)]
     for subnet, ips in subnets.items():
         if len(ips) < SUBNET_IP_THRESHOLD:
             continue
@@ -1316,6 +1429,12 @@ def threat_reason(ips):
     for unused_ip, data in ips:
         if data.get('404', 0) >= IP_404_THRESHOLD:
             types.add('404')
+        if has_burst(
+            data.get('403_times', []), IP_403_THRESHOLD, IP_403_WINDOW
+        ):
+            types.add('403')
+        if data.get('modsec', 0) > 0:
+            types.add('modsec')
         if data.get('bot', 0) > 0:
             types.add('bot')
         if data.get('scans'):
@@ -1556,12 +1675,24 @@ if duplicate_log_lines:
 
 threats = detect_threats(logs)
 filter_asn_whitelisted_countries(threats)
-print('# Found {0} threat /24 ranges'.format(len(threats)))
-log_event("Found {0} threat /24 ranges | Threshold: {1}+ IPs per subnet | TTL: {2} days".format(
-    len(threats), SUBNET_IP_THRESHOLD, int(RULE_TTL) // 86400
+direct_threat_count = sum(
+    1 for source in threats if source.endswith('/32')
+)
+subnet_threat_count = len(threats) - direct_threat_count
+print('# Found {0} threat sources ({1} /24 ranges, {2} exact IPs)'.format(
+    len(threats), subnet_threat_count, direct_threat_count
+))
+log_event("Found {0} threat sources | /24 ranges: {1} | Exact IPs: {2} | "
+          "Subnet threshold: {3}+ IPs | TTL: {4} days".format(
+    len(threats), subnet_threat_count, direct_threat_count,
+    SUBNET_IP_THRESHOLD, int(RULE_TTL) // 86400
 ))
 
 print('# Required distinct suspicious IPs per /24: {0}'.format(SUBNET_IP_THRESHOLD))
+print('# Required 403 responses for exact-IP blocking: {0} within {1} seconds'.format(
+    IP_403_THRESHOLD, IP_403_WINDOW
+))
+print('# ModSecurity deny blocking: exact /32 per offending IP')
 print('# Required repeated API enumeration/XML-RPC failures per IP: {0}'.format(API_PATH_THRESHOLD))
 print('# Whitelist: {0}'.format(', '.join(WHITELIST_RANGES) or 'none'))
 print('# Country CIDR exclusions: {0} ({1} loaded CIDRs; {2})'.format(
@@ -1669,7 +1800,9 @@ for subnet in sorted(threats.keys())[:100]:
         log_event("WOULD_ADD {0} | Threat: {1} | IPs: {2} | ASN: {3} | Country: {4}".format(
             subnet, threat_name, ip_count, asn, country
         ), "DRY-RUN")
-        print('# Would add range: {0} ({1}, {2} suspicious IPs)'.format(subnet, threat_name, ip_count))
+        print('# Would add source: {0} ({1}, {2} suspicious IPs)'.format(
+            subnet, threat_name, ip_count
+        ))
         print_threat_evidence(ips)
         print('# sudo iptables -A {0} -s {1} -m comment --comment \'{2}\' -j DROP'.format(IPTABLES_CHAIN, subnet, comment[:70]))
         print()
@@ -1702,7 +1835,9 @@ print()
 print('# ' + '='*68)
 print('# SUMMARY')
 print('# ' + '='*68)
-print('# Total /24 ranges: {0}'.format(len(threats)))
+print('# Total threat sources: {0} ({1} /24, {2} exact IP)'.format(
+    len(threats), subnet_threat_count, direct_threat_count
+))
 print('# Manual blacklist entries: {0}'.format(len(BLACKLISTED_IPS)))
 print('# Rules applied: {0}'.format(
     rules if not DRY_RUN else len(threats) + len(BLACKLISTED_IPS)
