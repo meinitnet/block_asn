@@ -22,6 +22,8 @@ Ordinary scan activity is reported or blocked only when:
 Two severe single-source signals bypass the distinct-`/24` requirement and block
 the exact `/32`: at least `IP_403_THRESHOLD` timestamped 403 responses within
 the sliding `IP_403_WINDOW`, or a ModSecurity access denial from that IP.
+Generated iptables comments identify `403-burst` or include the ModSecurity
+rule ID/message as `modsec(...)`.
 
 In live mode, rules expire after `RULE_TTL` seconds (default: seven days) and
 expired rules are removed on later runs. If a tracked firewall rule is already
@@ -255,7 +257,8 @@ Fields:
 
 - `Bot`: marker identifying Block3 comments;
 - `reason`: alphabetically sorted detected reason types, limited to the first
-  two: `404`, `scans(<path-category>,...)`, or `bot`;
+  two: `403-burst`, `404`, `modsec(<rule-or-message>)`,
+  `scans(<path-category>,...)`, or `bot`;
 - `scans(...)`: the dangerous path categories observed across the suspicious
   IPs, for example `scans(Env,Git)` or `scans(Admin,WPConfig)`;
 - `IPs`: distinct suspicious addresses found in the `/24`;
@@ -359,6 +362,7 @@ process output for warnings.
 | `LOG_LINES` | `1000` | Tail lines from each input log separately; total may be 2000 when both logs exist. `0` reads all lines |
 | `ASN_CACHE_BACKEND` | `sqlite` | ASN cache backend: `sqlite` or `mysql` |
 | `ASN_CACHE` | `/var/cache/apache-ip-scanner/asn_cache.db` | ASN SQLite cache |
+| `LOOKUP_WORKERS` | `8` | Concurrent country refresh and ASN lookup workers |
 | `MYSQL_ENABLED` | `0` | Compatibility alias that selects `mysql` if `ASN_CACHE_BACKEND` is unset |
 | `MYSQL_HOST` | `127.0.0.1` | MySQL host |
 | `MYSQL_PORT` | `3306` | MySQL port |

@@ -19,6 +19,7 @@
 #   LOG_LINES          Lines to analyze (default: 1000)
 #   ASN_CACHE_BACKEND  ASN cache backend: sqlite or mysql (default: sqlite)
 #   ASN_CACHE          SQLite cache path (default: /var/cache/apache-ip-scanner/asn_cache.db)
+#   LOOKUP_WORKERS     Concurrent ASN and country lookup workers (default: 8)
 #   SUBNET_IP_THRESHOLD  Distinct suspicious IPs in a /24 required (default: 3)
 #   IP_404_THRESHOLD   404s from one IP required for it to be suspicious (default: 10)
 #   IP_403_THRESHOLD   403s from one IP within IP_403_WINDOW required (default: 10)
@@ -45,7 +46,8 @@
 # Block reason / iptables comment schema:
 #   AS<asn>|<description>|Bot:<reason>[+<reason>]|IPs:<distinct-ip-count>|C:<country>
 #   Manual blacklist rule comment: Block3:ManualBlacklist
-#   Reasons: 403 | 404 | modsec | scans(<path-category>,...) | bot
+#   Reasons: 403-burst | 404 | modsec(<rule-or-message>) |
+#            scans(<path-category>,...) | bot
 #   At most the first two reason types are recorded.
 #   Example: Bot:404+scans(Env,Git)|IPs:3|AS15169|C:US|Company
 #   Comments replace apostrophes and are truncated to 70 characters.
@@ -76,6 +78,7 @@ Environment:
     LOG_LINES=COUNT                     Lines per log; 0 reads all (default: 1000)
     ASN_CACHE_BACKEND=sqlite|mysql      Storage backend (default: sqlite)
     ASN_CACHE=PATH                      SQLite database path
+    LOOKUP_WORKERS=COUNT                Concurrent network lookups (default: 8)
     SUBNET_IP_THRESHOLD=COUNT           Suspicious IPs required per /24 (default: 3)
     IP_404_THRESHOLD=COUNT              404s required per IP (default: 10)
     IP_403_THRESHOLD=COUNT              403s required in one burst (default: 10)
@@ -110,6 +113,7 @@ if [ -z "${ASN_CACHE_BACKEND+x}" ] && [ "${MYSQL_ENABLED:-0}" = "1" ]; then
 fi
 export ASN_CACHE_BACKEND="${ASN_CACHE_BACKEND:-sqlite}"
 export ASN_CACHE="${ASN_CACHE:-/var/cache/apache-ip-scanner/asn_cache.db}"
+export LOOKUP_WORKERS="${LOOKUP_WORKERS:-8}"
 export SUBNET_IP_THRESHOLD="${SUBNET_IP_THRESHOLD:-3}"
 export IP_404_THRESHOLD="${IP_404_THRESHOLD:-10}"
 export IP_403_THRESHOLD="${IP_403_THRESHOLD:-10}"
@@ -133,7 +137,7 @@ export MYSQL_DATABASE="${MYSQL_DATABASE:-}"
 export DRY_RUN=$([ "$APPLY_RULES" = "1" ] && echo "0" || echo "1")
 
 # Validate numeric thresholds
-if ! [[ "$SUBNET_IP_THRESHOLD" =~ ^[1-9][0-9]*$ ]] || ! [[ "$IP_404_THRESHOLD" =~ ^[1-9][0-9]*$ ]] || ! [[ "$IP_403_THRESHOLD" =~ ^[1-9][0-9]*$ ]] || ! [[ "$IP_403_WINDOW" =~ ^[1-9][0-9]*$ ]] || ! [[ "$API_PATH_THRESHOLD" =~ ^[1-9][0-9]*$ ]]; then
+if ! [[ "$SUBNET_IP_THRESHOLD" =~ ^[1-9][0-9]*$ ]] || ! [[ "$IP_404_THRESHOLD" =~ ^[1-9][0-9]*$ ]] || ! [[ "$IP_403_THRESHOLD" =~ ^[1-9][0-9]*$ ]] || ! [[ "$IP_403_WINDOW" =~ ^[1-9][0-9]*$ ]] || ! [[ "$API_PATH_THRESHOLD" =~ ^[1-9][0-9]*$ ]] || ! [[ "$LOOKUP_WORKERS" =~ ^[1-9][0-9]*$ ]]; then
     echo "# ERROR: thresholds must be positive integers" >&2
     exit 1
 fi
@@ -215,6 +219,10 @@ import ipaddress
 from datetime import datetime, timedelta
 from collections import defaultdict
 try:
+    from concurrent.futures import ThreadPoolExecutor
+except ImportError:
+    ThreadPoolExecutor = None
+try:
     from threading import Lock
 except:
     from dummy_threading import Lock
@@ -227,6 +235,7 @@ LOGFILE = os.environ.get("LOGFILE", "/var/log/apache2/access.log")
 ERRORLOG = os.environ.get("ERRORLOG", "/var/log/apache2/error_log")
 LOG_LINES = int(os.environ.get("LOG_LINES", "1000"))
 ASN_CACHE = os.environ.get("ASN_CACHE", "/var/cache/apache-ip-scanner/asn_cache.db")
+LOOKUP_WORKERS = int(os.environ.get("LOOKUP_WORKERS", "8"))
 SUBNET_IP_THRESHOLD = int(os.environ.get("SUBNET_IP_THRESHOLD", "3"))
 IP_404_THRESHOLD = int(os.environ.get("IP_404_THRESHOLD", "10"))
 IP_403_THRESHOLD = int(os.environ.get("IP_403_THRESHOLD", "10"))
@@ -890,14 +899,14 @@ def download_country_ranges():
     except OSError:
         pass
     import urllib.request
-    for country in WHITELIST_COUNTRIES:
+    def refresh_country(country):
         filename = os.path.join(DACH_CACHE, country + ".zone")
         refresh = True
         if os.path.isfile(filename):
             if time.time() - os.path.getmtime(filename) < DACH_CACHE_TTL:
                 refresh = False
         if not refresh:
-            continue
+            return
         url = "https://www.ipdeny.com/ipblocks/data/countries/" + country + ".zone"
         try:
             request = urllib.request.Request(
@@ -910,6 +919,12 @@ def download_country_ranges():
                 handle.write(content)
         except Exception as error:
             print("# WARNING: Could not update " + country.upper() + " ranges: " + str(error))
+    if ThreadPoolExecutor is None:
+        for country in WHITELIST_COUNTRIES:
+            refresh_country(country)
+        return
+    with ThreadPoolExecutor(max_workers=LOOKUP_WORKERS) as executor:
+        list(executor.map(refresh_country, WHITELIST_COUNTRIES))
 
 def load_country_ranges():
     ranges = []
@@ -1203,6 +1218,17 @@ def is_modsecurity_deny(line):
         )
     )
 
+def modsecurity_denial_reason(line):
+    """Extract a compact ModSecurity rule ID or message for rule comments."""
+    rule_id = re.search(r'\[id\s+"?(\d+)"?\]', line, re.I)
+    if rule_id:
+        return 'id:{0}'.format(rule_id.group(1))
+    message = re.search(r'\[msg\s+"([^"]+)"\]', line, re.I)
+    if message:
+        compact = re.sub(r'[^A-Za-z0-9_.-]+', '-', message.group(1)).strip('-')
+        return compact[:16] or 'denied'
+    return 'denied'
+
 def has_burst(timestamps, threshold, window):
     """Return whether a sliding time window contains enough events."""
     ordered = sorted(timestamps)
@@ -1283,10 +1309,6 @@ def detect_threats(logs):
         request, status = extract_request_and_status(line)
         line_threat = False
 
-        # Skip if request is from a legitimate bot
-        if is_legitimate_bot(user_agent):
-            continue
-        
         if source_ip:
             # 404 hammering
             if ' 404 ' in line:
@@ -1304,7 +1326,21 @@ def detect_threats(logs):
             if is_modsecurity_deny(line):
                 threats[source_ip].setdefault('modsec', 0)
                 threats[source_ip]['modsec'] += 1
+                threats[source_ip].setdefault('modsec_reasons', set()).add(
+                    modsecurity_denial_reason(line)
+                )
                 line_threat = True
+
+        # Legitimate crawlers remain eligible for severe 403/ModSecurity
+        # blocking, but are excluded from ordinary scan heuristics.
+        if is_legitimate_bot(user_agent):
+            if line_threat and source_ip:
+                if len(THREAT_EVIDENCE[source_ip]) < 3:
+                    sample = threat_evidence_text(source_ip, line)
+                    if sample not in THREAT_EVIDENCE[source_ip]:
+                        THREAT_EVIDENCE[source_ip].append(sample)
+            continue
+
         # Dangerous scans
         if source_ip:
             for pat, name in DANGEROUS_SCANS:
@@ -1432,9 +1468,10 @@ def threat_reason(ips):
         if has_burst(
             data.get('403_times', []), IP_403_THRESHOLD, IP_403_WINDOW
         ):
-            types.add('403')
+            types.add('403-burst')
         if data.get('modsec', 0) > 0:
-            types.add('modsec')
+            reasons = sorted(data.get('modsec_reasons', ()))
+            types.add('modsec({0})'.format(reasons[0] if reasons else 'denied'))
         if data.get('bot', 0) > 0:
             types.add('bot')
         if data.get('scans'):
@@ -1449,7 +1486,9 @@ def threat_reason(ips):
     return '+'.join(reasons[:2])
 
 def build_rule_comment(threat_name, ip_count, asn, country, description):
-    reason = (threat_name or 'unknown')[:20]
+    reason = re.sub(
+        r'[^A-Za-z0-9_()+:.,=-]+', '-', threat_name or 'unknown'
+    ).strip('-')[:20]
     asn_name = re.sub(r'\s+', ' ', description or 'UNKNOWN').strip()
     asn_name = asn_name.replace("'", "`")
     prefix = 'AS{0}|'.format(asn)
@@ -1489,7 +1528,9 @@ def read_logs():
     return logs, duplicate_count
 
 # ASN lookup
-def get_asn(ip):
+ASN_LOOKUP_RESULTS = {}
+
+def lookup_asn(ip):
     cached = asn_cache.get(ip)
     if cached:
         return (
@@ -1601,6 +1642,28 @@ def get_asn(ip):
     asn_cache.set(ip, asn, company, country)
     return asn, company, country
 
+def get_asn(ip):
+    """Memoize ASN results for the duration of one run."""
+    if ip in ASN_LOOKUP_RESULTS:
+        return ASN_LOOKUP_RESULTS[ip]
+    result = lookup_asn(ip)
+    ASN_LOOKUP_RESULTS[ip] = result
+    return result
+
+def prefetch_asn(threats):
+    """Resolve representative threat IPs concurrently before applying rules."""
+    ips = sorted(set(
+        data[0][0] for data in threats.values() if data
+    ))
+    if not ips:
+        return
+    if ThreadPoolExecutor is None:
+        for ip in ips:
+            get_asn(ip)
+        return
+    with ThreadPoolExecutor(max_workers=min(LOOKUP_WORKERS, len(ips))) as executor:
+        list(executor.map(get_asn, ips))
+
 def filter_asn_whitelisted_countries(threats):
     """Exclude candidate /24s whose representative IP belongs to a whitelisted country."""
     if not DACH_EXCLUDE or not WHITELIST_COUNTRIES:
@@ -1674,6 +1737,7 @@ if duplicate_log_lines:
     ))
 
 threats = detect_threats(logs)
+prefetch_asn(threats)
 filter_asn_whitelisted_countries(threats)
 direct_threat_count = sum(
     1 for source in threats if source.endswith('/32')
